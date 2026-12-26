@@ -301,7 +301,8 @@ fn finished_in(file: File, only: List<u16>) -> bool {
     return false
 }
 
-fn unpack(how: u8, bytes: List<u8>, from: usize, to: usize, out: mut List<u8>) ! String {
+/// Unpacks a chunk as it lies in a region file, packed in the way `how` says, onto `out`.
+pub fn unpack(how: u8, bytes: List<u8>, from: usize, to: usize, out: mut List<u8>) ! String {
     match how {
         1 | 2 => {
             match decompress_into(bytes, from, to, if how == 1 { Format.Gzip } else { Format.Zlib }, MOST, mut out) {

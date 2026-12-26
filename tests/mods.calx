@@ -1,0 +1,130 @@
+/// Tests for mods' blocks, on a mod's jar and a world made here. Which sides hide what's behind them
+/// matters most, as that decides what leaves the server. From the project's folder:
+///
+///     calx test tests/mods.calx
+module tests.mods
+
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.image.{Color, Image, Kind}
+import std.nbt.{Tag}
+import std.nbt.region.{RegionFile}
+import std.zip.{Writer}
+import server.mods.{add_mods}
+import server.states.{SHUT, SOLID, States, UNKNOWN, read_states}
+
+const TABLE: str = "\{\"flags\":[1,4],\"closes\":[0,63],\"covers\":[0,63],\"blocks\":[[\"minecraft:air\",0,0,[]],[\"minecraft:stone\",1,1,[]]]\}"
+
+fn jar(folder: String, name: String, files: List<(String, String)>) -> String ! Error {
+    var w = Writer.new()
+    for (file, body) in files { w.add(file.copy(), body.to_bytes()) }
+    w.add("assets/m/textures/block/full.png", Image.new(16, 16, Kind.Rgb, Color.rgb(9, 9, 9)).encode_png(1))
+    let at = "{folder}/{name}.jar"
+    try write(at, w.finish())
+    return at
+}
+
+fn boxed(to: str) -> String {
+    var faces: List<String> = []
+    for side in ["down", "up", "north", "south", "west", "east"] { faces.push("\"{side}\":\{\"texture\":\"#all\"\}") }
+    return "\{\"textures\":\{\"all\":\"m:block/full\"\},\"elements\":[\{\"from\":[0,0,0],\"to\":{to},\"faces\":\{{faces.join(",")}\}\}]\}"
+}
+
+// The table with the blocks of a world that has one of each.
+fn made() -> States ! Error {
+    let folder = "{temp_dir()!}/sunstone-mods-test"
+    try make_dir_all("{folder}/region")
+    let one = |model: str| "\{\"variants\":\{\"\":\{\"model\":\"m:block/{model}\"\}\}\}"
+    let mod_jar = try jar(folder, "mod", [
+        (String("assets/m/blockstates/cube.json"), one("cube")),
+        (String("assets/m/blockstates/slab.json"), one("slab")),
+        (String("assets/m/blockstates/lost.json"), one("lost")),
+        (String("assets/m/blockstates/parts.json"), String("\{\"multipart\":[\{\"when\":\{\"on\":\"true\"\},\"apply\":\{\"model\":\"m:block/cube\"\}\}]\}")),
+        (String("assets/m/blockstates/coded.json"), one("coded")),
+        (String("assets/m/blockstates/bare.json"), one("bare")),
+        (String("assets/m/blockstates/newer.json"), String("\{\"variants\":\{\"on=false\":\{\"model\":\"m:block/slab\"\},\"on=true\":\{\"model\":\"m:block/cube\"\}\}\}")),
+        (String("assets/m/blockstates/text.json"), one("slab")),
+        (String("assets/m/models/block/coded.json"), String("\{\"loader\":\"m:own\"\}")),
+        (String("assets/m/models/block/bare.json"), String("\{\"textures\":\{\"particle\":\"m:block/full\"\}\}")),
+        (String("assets/m/models/block/cube.json"), boxed("[16,16,16]")),
+        (String("assets/m/models/block/slab.json"), boxed("[16,8,16]")),
+    ])
+    let client = try jar(folder, "client", [])
+    var palette: List<Tag> = []
+    for name in ["m:cube", "m:slab", "m:lost", "m:parts", "m:coded", "m:bare"] {
+        var entry = LinkedMap<String, Tag>()
+        entry.insert(String("Name"), Tag.String(String(name)))
+        palette.push(Tag.Compound(entry))
+    }
+    // As this version of the game may write them.
+    var on = LinkedMap<String, Tag>()
+    on.insert(String("on"), Tag.String(String("true")))
+    var newer = LinkedMap<String, Tag>()
+    newer.insert(String("id"), Tag.String(String("m:newer")))
+    newer.insert(String("properties"), Tag.Compound(on))
+    palette.push(Tag.Compound(newer))
+    var states = LinkedMap<String, Tag>()
+    states.insert(String("palette"), Tag.List(palette))
+    var section = LinkedMap<String, Tag>()
+    section.insert(String("block_states"), Tag.Compound(states))
+    var root = LinkedMap<String, Tag>()
+    var texts = LinkedMap<String, Tag>()
+    texts.insert(String("palette"), Tag.List([Tag.String(String("m:text")), Tag.String(String("m:some_biome"))]))
+    var other = LinkedMap<String, Tag>()
+    other.insert(String("block_states"), Tag.Compound(texts))
+    root.insert(String("sections"), Tag.List([Tag.Compound(section), Tag.Compound(other)]))
+    var region = try RegionFile.open("{folder}/region/r.0.0.mca")
+    try region.write(0, 0, Tag.Compound(root))
+    try region.close()
+    let added = try add_mods(String(TABLE), [mod_jar], client, ["{folder}/region"])
+    let out = try read_states(added.table)
+    try remove_dir_all(folder)
+    return out
+}
+
+@test
+fn only_a_whole_side_closes() {
+    let states = made()!
+    let cube = states.by_name.find("m:cube") else { panic("no cube") }
+    assert(states.kinds[usize(cube.first)] & SOLID != 0)
+    assert(states.closes[usize(cube.first)] == SHUT)
+    let slab = states.by_name.find("m:slab") else { panic("no slab") }
+    assert(states.kinds[usize(slab.first)] & SOLID == 0)
+    // Its underside alone.
+    assert(states.closes[usize(slab.first)] == 1)
+}
+
+@test
+fn a_part_closes_only_where_it_is_there() {
+    let states = made()!
+    let parts = states.by_name.find("m:parts") else { panic("no parts") }
+    assert(parts.count == 2)
+    // With no part there, there's no telling what's drawn.
+    assert(states.closes[usize(parts.first)] == SHUT)
+    assert(states.closes[usize(parts.first) + 1] == SHUT)
+}
+
+@test
+fn a_block_without_its_model_stays_unknown() {
+    let states = made()!
+    assert(not states.by_name.contains(String("m:lost")))
+    assert(states.of(Tag.String(String("m:lost"))) == UNKNOWN)
+    assert(states.kinds[usize(UNKNOWN)] & SOLID != 0)
+}
+
+@test
+fn what_cannot_be_seen_for_sure_closes_every_side() {
+    let states = made()!
+    for name in ["m:coded", "m:bare"] {
+        let b = states.by_name.find(String(name)) else { panic("no block") }
+        assert(states.closes[usize(b.first)] == SHUT)
+    }
+}
+
+@test
+fn every_shape_of_palette_is_read() {
+    let states = made()!
+    let newer = states.by_name.find("m:newer") else { panic("an entry with an id wasn't read") }
+    assert(states.closes[usize(newer.first) + 1] == SHUT)
+    assert(states.by_name.contains(String("m:text")))
+    assert(not states.by_name.contains(String("m:some_biome")))
+}

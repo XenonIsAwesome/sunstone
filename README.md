@@ -105,6 +105,7 @@ Ray traced sends rays through the blocks within about 94 blocks of the middle of
 | --- | --- | --- |
 | `--jar FILE` | Minecraft's client jar, which textures and models come from | Needed |
 | `--pack FILE` | A resource pack or a mod's jar whose look goes over the game's. Give it again for more, the topmost last | None |
+| `--mods DIR` | A folder of mods' jars. The blocks of theirs that the world has when the map starts are shown, but not those of jars bundled inside a jar, and visitors can tell which those are, even ones only under ground. One placed for the first time later shows after a restart. What a mod draws by its own code, such as turning parts, may be missing or stand still | None |
 | `--port N` | The port on this machine | 8123 |
 | `--threads N` | How many threads read the world | 4 |
 | `--memory N` | About how many megabytes to use, not counting the 30 to 50 it needs for itself. Each reading thread takes about 16 of them, and the rest keeps finished tiles and what they're made of | 192 |

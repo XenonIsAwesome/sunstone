@@ -37,8 +37,9 @@ pub struct Take {
     pub meta: Json
 }
 
-/// Reads it from the first `count` archives.
-pub fn gather(zips: List<Jar>, count: usize) -> Gathered ! Error {
+/// Reads it from the first `count` archives. Those from `mods.0` to before `mods.1` are mods' jars, of whose
+/// looks only the files in `keep` are taken.
+pub fn gather(zips: List<Jar>, count: usize, mods: (usize, usize) = (0, 0), keep: List<String> = []) -> Gathered ! Error {
     // The last archive with a file wins, as the game's top resource pack does. Where the others have it is
     // kept as well, for when that one can't be used.
     var states = LinkedMap<String, List<(usize, usize)>>()
@@ -46,11 +47,22 @@ pub fn gather(zips: List<Jar>, count: usize) -> Gathered ! Error {
     var textures = LinkedMap<String, List<(usize, usize)>>()
     var animations = LinkedMap<String, List<(usize, usize)>>()
     var biomes = LinkedMap<String, List<(usize, usize)>>()
+    var wanted = Set<String>()
+    for name in keep { wanted.insert(name.copy()) }
     for (z, zip) in zips.enumerate() {
         // The ones after these are the world's own datapacks.
         if z == count { break }
         for i in 0..zip.len() {
             let name = zip.name(i)
+            if z >= mods.0 and z < mods.1 and name.starts_with("assets/") {
+                if not wanted.contains(name) { continue }
+                // A mod's models and textures may be in any folder.
+                if let id = id_in(name, "assets/", "/blockstates/", ".json") { note(mut states, id, (z, i)) }
+                if let id = id_in(name, "assets/", "/models/", ".json") { note(mut models, id, (z, i)) }
+                if let id = id_in(name, "assets/", "/textures/", ".png") { note(mut textures, id, (z, i)) }
+                if let id = id_in(name, "assets/", "/textures/", ".png.mcmeta") { note(mut animations, id, (z, i)) }
+                continue
+            }
             if let id = id_in(name, "assets/", "/blockstates/", ".json") { note(mut states, id, (z, i)) }
             if let id = id_in(name, "assets/", "/models/block/", ".json") { note(mut models, id.replace(":", ":block/"), (z, i)) }
             if let id = id_in(name, "data/", "/worldgen/biome/", ".json") { note(mut biomes, id, (z, i)) }

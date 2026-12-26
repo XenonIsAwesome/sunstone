@@ -2,7 +2,7 @@
 import { bytes, insist, json, pauseBefore, Refused, spread } from "./again";
 import { Blocked } from "./walk";
 import { Crew } from "./crew";
-import { FLUID, plainName, SOLID } from "./look";
+import { FLUID, callThem, plainName, SOLID } from "./look";
 import { keyOf, Land, type LandLimits } from "./land";
 import { clamp, dot, inView, looking, type Mat4, mix, multiply, orthographic, perspective, smooth, undo, unit, type Vec3, cross } from "./math";
 import { Darkroom, type Lens } from "./darkroom";
@@ -32,6 +32,8 @@ export interface Dimension {
 
 export interface World {
   name: string;
+  /** What mods' blocks are called, by ID. */
+  called?: Record<string, string>;
   spawn: Vec3;
   regions: [number, number][];
   dimensions?: Dimension[];
@@ -510,6 +512,7 @@ export class SunMap {
     this.dimensions = this.numbered ? world.dimensions! : [{ id: "minecraft:overworld", name: "Overworld", sky: true, regions: world.regions }];
     this.chosen = this.fit = suits(gl);
     this.traces = Tracer.fits(gl);
+    callThem(world.called);
     this.view = { x: world.spawn[0], y: world.spawn[1], z: world.spawn[2], far: 190, turn: -0.62, tilt: 0.62 };
     this.goal = { ...this.view };
     this.last = { ...this.view };

@@ -1,0 +1,600 @@
+/// Mods' blocks, from their jars. data/blocks.json only has the game's own, and there's no room for every
+/// block a modpack has, neither among the 65,535 states a tile can name nor among the textures a graphics
+/// card takes. So the world is read once at the start for the blocks it has, and only those are added to
+/// the table, with only their own files taken from the jars.
+///
+/// A block that's placed for the first time after that is a hole until the map starts again.
+module server.mods
+
+import std.bytes.{u32_be}
+import std.fs.{list, read}
+import std.image.png.{decode}
+import std.json.{Json, parse}
+import std.nbt.{Tag, decode_any}
+import std.path
+import server.dimensions.{regions_in}
+import server.jar.{Jar}
+import server.states.{name_of}
+import server.world.{HEADER, entry, is_place, unpack}
+
+/// How many states a tile can name, and the most one block may take of them.
+const ROOM: usize = 65535
+const MOST_STATES: usize = 4096
+/// How deep a model's parents go before it's given up on.
+const DEEPEST: usize = 32
+const ALL_SIDES: u8 = 63
+const SIDES: [str; 6] = ["down", "up", "north", "south", "west", "east"]
+
+/// What the mods add.
+pub struct Modded {
+    /// data/blocks.json with the mods' blocks after the game's own.
+    pub table: String
+    /// The files under `assets/` that are wanted from the mods' jars.
+    pub keep: List<String>
+    /// What each added block is called, as a JSON object by its ID.
+    pub called: String
+    pub notes: List<String>
+}
+
+/// The jars in `folder`, by name.
+pub fn jars_in(folder: String) -> List<String> ! Error {
+    var out: List<String> = []
+    for e in try list(folder).context("reading {folder}") {
+        if e.ends_with(".jar") { out.push(path.join(folder, e)) }
+    }
+    out.sort()
+    return out
+}
+
+fn max_of(a: usize, b: usize) -> usize {
+    return if a > b { a } else { b }
+}
+
+// The text kept under `key`, or nothing.
+fn text_at(map: Map<String, String>, key: String) -> String {
+    if let v = map.find(key) { return v.copy() }
+    return String()
+}
+
+// The same, of a state, whose properties are kept in order.
+fn value_of(state: LinkedMap<String, String>, key: String) -> String {
+    if let v = state.find(key) { return v.copy() }
+    return String()
+}
+
+// What the world has of one block: each property it's saved with, and the values seen.
+type Seen = LinkedMap<String, Set<String>>
+
+struct Shelf {
+    // The mods' jars, then the client's, so a mod's file is found first.
+    zips: List<Jar>
+    mods: usize
+    opaque: Map<String, bool>
+}
+
+/// A model with its parents taken in.
+struct Model {
+    elements: List<Json>
+    textures: Map<String, String>
+    // It's drawn by a mod's own code, so what's in the file may not be what's there.
+    loader: bool
+}
+
+impl Shelf {
+    fn file(self, name: String) -> List<u8>? {
+        for z in self.zips {
+            if let i = z.find(name) {
+                if let ok(bytes) = z.read(i) { return some(bytes) }
+            }
+        }
+        return none
+    }
+
+    fn json(self, name: String) -> Json? {
+        let bytes = self.file(name) else { return none }
+        return match parse(String.from_utf8(bytes) ?? String()) {
+            ok(v) => some(v),
+            err(_) => none,
+        }
+    }
+
+    // Whether no pixel of a texture can be seen through.
+    fn is_opaque(mut self, id: String) -> bool {
+        if let known = self.opaque.get(id) { return known }
+        var solid = false
+        if let bytes = self.file(asset(id, "textures", "png")) {
+            if let ok(d) = decode(bytes) {
+                solid = true
+                if d.channels == 2 or d.channels == 4 {
+                    for i in 0..d.width * d.height {
+                        if d.pixels[i * d.channels + d.channels - 1] != 255 {
+                            solid = false
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        self.opaque.insert(id.copy(), solid)
+        return solid
+    }
+
+    // The model `id`, and the names of all the files it takes in `keep`.
+    fn model(self, id: String, keep: mut Set<String>) -> Model? {
+        var out = Model { elements: [], textures: Map(), loader: false }
+        var next = spaced(id)
+        var has_elements = false
+        for _ in 0..DEEPEST {
+            // The game's own made-up parents have no file.
+            if next.starts_with("minecraft:builtin/") { return some(out) }
+            let file = asset(next, "models", "json")
+            let v = self.json(file) else { return none }
+            keep.insert(file.copy())
+            if v.get("loader") != none { out.loader = true }
+            if let Json.Object(t) = v.get("textures") ?? Json.Null {
+                for (key, value) in t {
+                    // The child's word goes before the parent's.
+                    if not out.textures.contains(key) { out.textures.insert(key.copy(), value.as_str() ?? String()) }
+                }
+            }
+            if not has_elements {
+                if let Json.Array(all) = v.get("elements") ?? Json.Null {
+                    out.elements = all.copy()
+                    has_elements = true
+                }
+            }
+            let parent = (v.get("parent") ?? Json.Null).as_str() else { return some(out) }
+            next = spaced(parent)
+        }
+        return none
+    }
+
+    // The sides of a block this model fills whole with something that can't be seen through.
+    fn sides(mut self, m: Model) -> u8 {
+        var mask: u8 = 0
+        if m.loader { return 0 }
+        for e in m.elements {
+            if let turn = e.get("rotation") {
+                if ((turn.get("angle") ?? Json.Null).as_f64() ?? 0.0) != 0.0 { continue }
+            }
+            let from = corner(e, "from") else { continue }
+            let to = corner(e, "to") else { continue }
+            let faces = e.get("faces") ?? Json.Null
+            for side in 0usize..6 {
+                let face = faces.get(String(SIDES[side])) else { continue }
+                // Down and up lie along y, north and south along z, west and east along x.
+                let along: usize = if side < 2 { 1 } else if side < 4 { 2 } else { 0 }
+                let low = side % 2 == 0
+                if (low and from[along] > 0.0) or (not low and to[along] < 16.0) { continue }
+                var whole = true
+                for other in 0usize..3 {
+                    if other != along and (from[other] > 0.0 or to[other] < 16.0) { whole = false }
+                }
+                if not whole { continue }
+                var texture = (face.get("texture") ?? Json.Null).as_str() ?? String()
+                for _ in 0..DEEPEST {
+                    if not texture.starts_with("#") { break }
+                    texture = text_at(m.textures, texture[1..texture.len()])
+                }
+                if texture.is_empty() or texture.starts_with("#") { continue }
+                if self.is_opaque(spaced(texture)) { mask = mask | (u8.wrap(1u32 << u32.wrap(side))) }
+            }
+        }
+        return mask
+    }
+}
+
+// Takes down the textures a model names.
+fn keep_textures(m: Model, keep: mut Set<String>) {
+    for (_, texture) in m.textures {
+        if texture.starts_with("#") or texture.is_empty() { continue }
+        let file = asset(spaced(texture), "textures", "png")
+        keep.insert("{file}.mcmeta")
+        keep.insert(file)
+    }
+}
+
+fn corner(e: Json, key: str) -> [f64; 3]? {
+    let a = e.get(String(key)) ?? Json.Null
+    if a.at(2) == none { return none }
+    return some([(a.at(0) ?? Json.Null).as_f64() ?? 0.0, (a.at(1) ?? Json.Null).as_f64() ?? 0.0, (a.at(2) ?? Json.Null).as_f64() ?? 0.0])
+}
+
+fn spaced(id: String) -> String {
+    return if id.contains(":") { id.copy() } else { "minecraft:{id}" }
+}
+
+fn asset(id: String, folder: str, end: str) -> String {
+    let (space, name) = spaced(id).split_once(":") ?? (String("minecraft"), id.copy())
+    return "assets/{space}/{folder}/{name}.{end}"
+}
+
+// Where a side goes when a model is turned by quarters, about x and then about y, as the game does it.
+fn turned(mask: u8, x: i64, y: i64) -> u8 {
+    var out = mask
+    // down, up, north, south, west, east: up goes north, north down, down south and south up.
+    for _ in 0..(x / 90 % 4 + 4) % 4 { out = moved(out, [3, 2, 0, 1, 4, 5]) }
+    // north goes east, east south, south west and west north.
+    for _ in 0..(y / 90 % 4 + 4) % 4 { out = moved(out, [0, 1, 5, 4, 2, 3]) }
+    return out
+}
+
+fn moved(mask: u8, to: [u8; 6]) -> u8 {
+    var out: u8 = 0
+    for side in 0usize..6 {
+        if mask & (u8.wrap(1u32 << u32.wrap(side))) != 0 { out = out | (u8.wrap(1u32 << u32(to[side]))) }
+    }
+    return out
+}
+
+// A value as blockstate files write it: a text, or a bare `true` or number.
+fn said(v: Json) -> String {
+    return v.as_str() ?? "{v}"
+}
+
+// Whether a state is one a multipart's `when` asks for.
+fn meets(when: Json, state: LinkedMap<String, String>) -> bool {
+    let Json.Object(all) = when else { return true }
+    for (key, value) in all {
+        if key == "OR" or key == "AND" {
+            let Json.Array(each) = value else { return false }
+            var any = false
+            var every = true
+            for one in each {
+                if meets(one, state) { any = true } else { every = false }
+            }
+            if (key == "OR" and not any) or (key == "AND" and not every) { return false }
+            continue
+        }
+        var wanted = said(value)
+        let not_these = wanted.starts_with("!")
+        if not_these { wanted = wanted[1..wanted.len()] }
+        let has = value_of(state, key)
+        var among = false
+        for w in wanted.split("|") {
+            if w == has { among = true }
+        }
+        if among == not_these { return false }
+    }
+    return true
+}
+
+// The values a multipart's `when` names, by property.
+fn named_in(when: Json, into: mut Seen) {
+    let Json.Object(all) = when else { return }
+    for (key, value) in all {
+        if key == "OR" or key == "AND" {
+            if let Json.Array(each) = value {
+                for one in each { named_in(one, mut into) }
+            }
+            continue
+        }
+        var wanted = said(value)
+        if wanted.starts_with("!") { wanted = wanted[1..wanted.len()] }
+        for w in wanted.split("|") { saw(mut into, key, w) }
+    }
+}
+
+fn saw(into: mut Seen, key: String, value: String) {
+    if let had = mut into.find(key) {
+        had.insert(value.copy())
+        return
+    }
+    var values = Set<String>()
+    values.insert(value.copy())
+    into.insert(key.copy(), values)
+}
+
+// The model a variant or a part names, the first where a place picks one of several.
+fn choice(v: Json) -> (String, i64, i64)? {
+    var one = v.copy()
+    if let Json.Array(_) = v { one = v.at(0) ?? Json.Null }
+    let model = (one.get("model") ?? Json.Null).as_str() else { return none }
+    return some((model, (one.get("x") ?? Json.Null).as_i64() ?? 0, (one.get("y") ?? Json.Null).as_i64() ?? 0))
+}
+
+// Every model a blockstate file may use.
+fn all_models(states: Json) -> List<String> {
+    var values: List<Json> = []
+    if let Json.Object(variants) = states.get("variants") ?? Json.Null {
+        for (_, v) in variants { values.push(v.copy()) }
+    }
+    if let Json.Array(parts) = states.get("multipart") ?? Json.Null {
+        for p in parts { values.push(p.get("apply") ?? Json.Null) }
+    }
+    var out: List<String> = []
+    for v in values {
+        var each: List<Json> = [v.copy()]
+        if let Json.Array(all) = v { each = all.copy() }
+        for one in each {
+            if let model = (one.get("model") ?? Json.Null).as_str() {
+                if not out.contains(model) { out.push(model) }
+            }
+        }
+    }
+    return out
+}
+
+// The models a state is drawn with, each with how it's turned. Of a multipart, the parts whose `when` it meets.
+fn models_of(states: Json, state: LinkedMap<String, String>) -> List<(String, i64, i64)> {
+    var out: List<(String, i64, i64)> = []
+    if let Json.Object(variants) = states.get("variants") ?? Json.Null {
+        for (key, v) in variants {
+            var fits = true
+            for pair in key.split(",") {
+                if let (name, value) = pair.split_once("=") {
+                    if value_of(state, name) != value { fits = false }
+                }
+            }
+            if fits {
+                if let c = choice(v) { out.push(c) }
+                return out
+            }
+        }
+        return out
+    }
+    if let Json.Array(parts) = states.get("multipart") ?? Json.Null {
+        for p in parts {
+            if not meets(p.get("when") ?? Json.Null, state) { continue }
+            if let c = choice(p.get("apply") ?? Json.Null) { out.push(c) }
+        }
+    }
+    return out
+}
+
+// The list a section's blocks are picked from, as a chunk starts it: a list named `palette`, of compounds
+// or of texts, and then what kind it is. Biomes have one of texts too.
+const PALETTE: [u8; 10] = [9, 0, 7, 112, 97, 108, 101, 116, 116, 101]
+
+// What the world has that the game doesn't.
+struct Found {
+    blocks: LinkedMap<String, Seen>
+    // Those that are blocks for sure, and not perhaps a biome.
+    sure: Set<String>
+}
+
+// Takes down the block a palette entry names, if it isn't the game's.
+fn note_entry(e: Tag, known: Set<String>, found: mut Found) {
+    var sure = false
+    if let Tag.Compound(parts) = e {
+        // An entry in a palette of names and compounds, which NBT keeps as compounds alone.
+        if parts.len() == 1 {
+            if let inner = parts.find("") {
+                note_entry(inner, known, mut found)
+                return
+            }
+        }
+        sure = true
+    }
+    let name = name_of(e)
+    if not name.contains(":") or name.starts_with("minecraft:") or known.contains(name) { return }
+    if not found.blocks.contains(name) { found.blocks.insert(name.copy(), LinkedMap<String, Set<String>>()) }
+    if sure { found.sure.insert(name.copy()) }
+    let Tag.Compound(parts) = e else { return }
+    if let seen = mut found.blocks.find(name) {
+        for key in ["properties", "Properties"] {
+            if let Tag.Compound(given) = parts.find(String(key)) {
+                for (property, value) in given {
+                    if let Tag.String(v) = value { saw(mut seen, property, v) }
+                }
+            }
+        }
+    }
+}
+
+fn look_through(chunk: mut List<u8>, known: Set<String>, found: mut Found) {
+    var i: usize = 0
+    while i + PALETTE.len() + 5 <= chunk.len() {
+        if chunk[i] != 9 or chunk[i + 2] != 7 {
+            i += 1
+            continue
+        }
+        var same = chunk[i + 10] == 8 or chunk[i + 10] == 10
+        for k in 0..PALETTE.len() {
+            if chunk[i + k] != PALETTE[k] {
+                same = false
+                break
+            }
+        }
+        if not same {
+            i += 1
+            continue
+        }
+        // The name's last letter gives way to the list's kind, so that it reads as a tag.
+        chunk[i + 9] = 9
+        var at = i + 9
+        let ok(tag) = decode_any(chunk, mut at) else {
+            i += PALETTE.len()
+            continue
+        }
+        i = at
+        let Tag.List(entries) = tag else { continue }
+        for e in entries { note_entry(e, known, mut found) }
+    }
+}
+
+/// The blocks in the region files of `folders` that aren't in `known`, with their properties.
+fn blocks_in(folders: List<String>, known: Set<String>) -> Found {
+    var found = Found { blocks: LinkedMap(), sure: Set() }
+    var flat: List<u8> = []
+    for folder in folders {
+        for (rx, rz) in regions_in(folder) {
+            let ok(bytes) = read("{folder}/r.{rx}.{rz}.mca") else { continue }
+            if bytes.len() < HEADER { continue }
+            for i in 0..1024 {
+                let (place, _) = entry(bytes, i % 32, i / 32)
+                if not is_place(place) { continue }
+                let from = usize(place >> 8) * 4096
+                if from + 5 > bytes.len() { continue }
+                let length = usize(u32_be(bytes, from))
+                let end = from + 4 + length
+                if length < 1 or end > bytes.len() { continue }
+                flat.clear()
+                // A chunk the game is halfway through writing is passed over. There are plenty of others.
+                if let err(_) = unpack(bytes[from + 4], bytes, from + 5, end, mut flat) { continue }
+                look_through(mut flat, known, mut found)
+            }
+        }
+    }
+    return found
+}
+
+// What a mod's language file calls a block.
+fn called(mods: Shelf, name: String) -> String? {
+    let (space, id) = name.split_once(":") else { return none }
+    let words = mods.json("assets/{space}/lang/en_us.json") else { return none }
+    return (words.get("block.{space}.{id.replace("/", ".")}") ?? Json.Null).as_str()
+}
+
+/// Adds to `table`, the text of data/blocks.json, each block of the mods in `mods` that the region files
+/// in `folders` have. `client` is the game's own jar, which mods' models build on.
+pub fn add_mods(table: String, mods: List<String>, client: String, folders: List<String>) -> Modded ! Error {
+    var shelf = Shelf { zips: [], mods: mods.len(), opaque: Map() }
+    for file in mods {
+        match Jar.open(file) {
+            ok(z) => shelf.zips.push(z),
+            err(e) => fail "{file} isn't a jar that can be read: {e}",
+        }
+    }
+    match Jar.open(client) {
+        ok(z) => shelf.zips.push(z),
+        err(e) => fail "{client} isn't a jar that can be read: {e}",
+    }
+    let root = try parse(table)
+    let Json.Object(members) = root else { fail "the block table isn't an object" }
+    var out = members.copy()
+    var flags: List<Json> = []
+    var closes: List<Json> = []
+    var covers: List<Json> = []
+    var blocks: List<Json> = []
+    if let Json.Array(all) = root.get("flags") ?? Json.Null { flags = all.copy() }
+    if let Json.Array(all) = root.get("closes") ?? Json.Null { closes = all.copy() }
+    if let Json.Array(all) = root.get("covers") ?? Json.Null { covers = all.copy() }
+    if let Json.Array(all) = root.get("blocks") ?? Json.Null { blocks = all.copy() }
+    if closes.len() != flags.len() or covers.len() != flags.len() { fail "the block table is too old to add mods to" }
+    var known = Set<String>()
+    for b in blocks { known.insert((b.at(0) ?? Json.Null).as_str() ?? String()) }
+
+    var added = Modded { table: String(), keep: [], called: String(), notes: [] }
+    var names = LinkedMap<String, Json>()
+    var count: usize = 0
+    let found = blocks_in(folders, known)
+    var order: List<String> = []
+    for (name, _) in found.blocks { order.push(name.copy()) }
+    order.sort()
+    for name in order {
+        var seen = Seen()
+        if let had = found.blocks.find(name) { seen = had.copy() }
+        let file = asset(name, "blockstates", "json")
+        let states = shelf.json(file) else {
+            if found.sure.contains(name) { added.notes.push("No mod has a look for the block {name}.") }
+            continue
+        }
+        // Without all of its models a block is left as unknown, which hides what's behind it.
+        var taken = Set<String>()
+        var models = Map<String, Model>()
+        var whole = true
+        for id in all_models(states) {
+            if let m = shelf.model(id, mut taken) {
+                if m.loader { added.notes.push("{name} is drawn by its mod's own code, so it may look wrong.") }
+                keep_textures(m, mut taken)
+                models.insert(id.copy(), m)
+            } else {
+                whole = false
+            }
+        }
+        if not whole {
+            added.notes.push("A model of the block {name} can't be read, so it's left out.")
+            continue
+        }
+        // The values the file names, and those the world has, which is more: a file says nothing of
+        // what changes nothing about the look.
+        if let Json.Object(variants) = states.get("variants") ?? Json.Null {
+            for (key, _) in variants {
+                for pair in key.split(",") {
+                    if let (property, value) = pair.split_once("=") { saw(mut seen, property, value) }
+                }
+            }
+        }
+        if let Json.Array(parts) = states.get("multipart") ?? Json.Null {
+            for p in parts { named_in(p.get("when") ?? Json.Null, mut seen) }
+        }
+        var properties: List<(String, List<String>)> = []
+        var keys: List<String> = []
+        for (key, _) in seen { keys.push(key.copy()) }
+        keys.sort()
+        var total: usize = 1
+        for key in keys {
+                        var sorted: List<String> = []
+            if let values = seen.find(key) {
+                for v in values { sorted.push(v.copy()) }
+            }
+            // A switch has both, and `false` first, which is what it's taken to be if nothing says.
+            if sorted.contains("true") and not sorted.contains("false") { sorted.push(String("false")) }
+            if sorted.contains("false") and not sorted.contains("true") { sorted.push(String("true")) }
+            sorted.sort()
+            total *= sorted.len()
+            properties.push((key.copy(), sorted))
+            if total > MOST_STATES { break }
+        }
+        if total > MOST_STATES or flags.len() + total > ROOM {
+            added.notes.push("The block {name} has more states than there's room for, so it's left out.")
+            continue
+        }
+
+        // The last property changes fastest, as in the game.
+        var strides: List<usize> = [1; properties.len()]
+        var stride: usize = 1
+        var k = properties.len()
+        while k > 0 {
+            k -= 1
+            strides[k] = stride
+            stride *= properties[k].1.len()
+        }
+        let first = flags.len()
+        for s in 0..total {
+            var state = LinkedMap<String, String>()
+            var wet = false
+            for (i, p) in properties.enumerate() {
+                let value = p.1[s / strides[i] % p.1.len()].copy()
+                if p.0 == "waterlogged" and value == "true" { wet = true }
+                state.insert(p.0.copy(), value)
+            }
+            var mask: u8 = 0
+            var drawn = false
+            var unsure = false
+            for (id, x, y) in models_of(states, state) {
+                if let m = models.find(id) {
+                    mask = mask | turned(shelf.sides(m), x, y)
+                    drawn = drawn or not m.elements.is_empty()
+                    unsure = unsure or m.loader
+                }
+            }
+            // What can't be seen for sure hides what's behind it, as a block nobody knows does.
+            if unsure or not drawn { mask = ALL_SIDES }
+            // The same bits as server.states reads: water in it, and a full cube that hides what's behind it.
+            var flag: i64 = if wet { 2 } else { 0 }
+            if mask == ALL_SIDES { flag += 4 }
+            flags.push(Json.Int(flag))
+            closes.push(Json.Int(i64(mask)))
+            covers.push(Json.Int(i64(mask)))
+        }
+        var listed: List<Json> = []
+        for (i, p) in properties.enumerate() {
+            listed.push(Json.Array([Json.Str(p.0.copy()), Json.Int(i64.wrap(strides[i])), Json.Array(p.1.map(|v| Json.Str(v.copy())))]))
+        }
+        blocks.push(Json.Array([Json.Str(name.copy()), Json.Int(i64.wrap(first)), Json.Int(i64.wrap(first)), Json.Array(listed)]))
+        added.keep.push(file)
+        for f in taken { added.keep.push(f.copy()) }
+        if let word = called(shelf, name) { names.insert(name.copy(), Json.Str(word)) }
+        count += 1
+    }
+    out.insert(String("flags"), Json.Array(flags))
+    out.insert(String("closes"), Json.Array(closes))
+    out.insert(String("covers"), Json.Array(covers))
+    out.insert(String("blocks"), Json.Array(blocks))
+    added.table = "{Json.Object(out)}"
+    added.called = "{Json.Object(names)}"
+    added.notes.push("Added {count} blocks of the {max_of(count, found.sure.len())} from mods that the world has. One placed for the first time from now on shows once the map starts again.")
+    return added
+}

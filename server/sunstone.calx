@@ -31,11 +31,12 @@ import server.link.{LARGEST, Link, Stage, Step, beside}
 import server.preview.{Previews}
 import server.ready.{make_ready}
 import server.mobs.{Pretenders}
+import server.mods.{add_mods, jars_in}
 import server.settings.{Settings}
 import server.shapes.{Outfits, Tailor}
 import server.slider.{Slider, time_in}
 import server.start.{PAUSES, find_jar, wait_until_ready, will_fetch}
-import server.states.{States, load_states}
+import server.states.{States, read_states}
 import server.store.{mark_of}
 import server.watch.{News, Watcher, finished_regions}
 import server.work.{Done, Job, Worker}
@@ -89,6 +90,9 @@ struct Args {
     jar: String?
     /// A resource pack or a mod's jar whose look goes over the game's. May be given again.
     pack: List<String>
+    /// A folder of mods' jars, whose blocks are shown as far as the world has them at the start. That tells
+    /// whoever looks which of them there are, even ones that are only under ground.
+    mods: String?
     /// The port to serve the map on, on this machine only.
     port: u16 = 8123
     /// How many threads read the world.
@@ -201,6 +205,7 @@ struct Site {
     spawn: (i64, i64, i64)
     about: Fixed
     front: Front
+    called: String
     previews: Previews
     // What mobs are drawn with, empty until it's ready.
     behind_proxy: bool
@@ -242,7 +247,11 @@ struct Site {
 struct Prepared {
     states: Shared<States>
     jars: List<String>
+    // With the mods' among them, which dimensions' types are read from too.
+    every_jar: List<String>
     table: String
+    // What mods' blocks are called, as a JSON object.
+    called: String
     dimensions: List<Shared<Dimension>>
     finished: List<List<(i32, i32)>>
     front: Front
@@ -256,18 +265,39 @@ fn prepare(args: Args) -> Prepared ! Error {
     let jar = args.jar.copy() ?? String()
     if not is_file(jar) { fail "there's no file at {jar}. The map takes its textures from Minecraft's client jar, so give the path of one with --jar" }
     let blocks = path.join(data, "blocks.json")
-    let states = Shared(try load_states(blocks))
-    var jars: List<String> = [jar]
+    var jars: List<String> = [jar.copy()]
     jars.extend(args.pack)
-    let table = (try read_text(blocks)) ?? String()
+    var table = (try read_text(blocks)) ?? String()
+    var called = String("\{\}")
     var notes: List<String> = []
     var dimensions: List<Shared<Dimension>> = []
+    var every_jar: List<String> = []
     let front = {
         // The jar is only held for as long as it takes to start.
-        let packs = try open_packs(jars, args.world)
+        var mods: List<String> = []
+        if let folder = args.mods { mods = try jars_in(folder) }
+        // The mods go under the packs, so that a pack can change how they look.
+        var looks: List<String> = [jar.copy()]
+        looks.extend(mods.copy())
+        looks.extend(args.pack.copy())
+        every_jar = looks.copy()
+        let packs = try open_packs(looks, args.world)
         for d in find_dimensions(args.world, packs) { dimensions.push(Shared(d.copy())) }
-        try make_front(packs.zips, jars.len(), table, mut notes)
+        var keep: List<String> = []
+        if not mods.is_empty() {
+            var folders: List<String> = []
+            for d in dimensions {
+                if args.show_nether or d.value.shape.sky { folders.push(d.value.folder.copy()) }
+            }
+            let added = try add_mods(table, mods, jar, folders)
+            table = added.table.copy()
+            called = added.called.copy()
+            keep = added.keep.copy()
+            notes.extend(added.notes.copy())
+        }
+        try make_front(packs.zips, looks.len(), table, (1, 1 + mods.len()), keep, mut notes)
     }
+    let states = Shared(try read_states(table))
     // Making those took many times what they are, and the mobs' looks come next.
     trim()
     // A game that's just made its world saves the first of it some minutes later.
@@ -296,7 +326,7 @@ fn prepare(args: Args) -> Prepared ! Error {
         }
     }
     if is_old { notes.push(String(OLD)) } else if dimensions.is_empty() { notes.push("There's nothing in this world to show yet. Each part of it comes once the game has made it.") }
-    return Prepared { states: states, jars: jars, table: table, dimensions: dimensions, finished: finished, front: front, notes: notes }
+    return Prepared { called: called, states: states, jars: jars, every_jar: every_jar, table: table, dimensions: dimensions, finished: finished, front: front, notes: notes }
 }
 
 fn listen_on(port: u16) -> Server ! Error {
@@ -407,6 +437,8 @@ fn main() ! Error {
     }
     for note in ready.notes { tell_owner(mut link, note) }
     let (states, jars, dimensions, finished, front) = (ready.states, ready.jars, ready.dimensions, ready.finished, ready.front)
+    let called = ready.called.copy()
+    let every_jar = ready.every_jar.copy()
     let jobs = Receiver<Job>()
     var to_readers = jobs.sender()
     var results = Receiver<Done>()
@@ -420,7 +452,7 @@ fn main() ! Error {
     _ = unsafe { Thread.spawn(Sweeper { asked: sweeps }) }
     var outfits = Receiver<Outfits>()
     _ = unsafe { Thread.spawn(Tailor { jars: jars.copy(), out: outfits.sender(), waker: try server.waker() }) }
-    _ = unsafe { Thread.spawn(Watcher { world: args.world.copy(), jars: jars, roofed: args.show_nether, dimensions: dimensions.copy(), finished: finished.copy(), out: news.sender(), waker: try server.waker() }) }
+    _ = unsafe { Thread.spawn(Watcher { world: args.world.copy(), jars: every_jar, roofed: args.show_nether, dimensions: dimensions.copy(), finished: finished.copy(), out: news.sender(), waker: try server.waker() }) }
 
     let (name, known_spawn) = describe(args.world)
     // Without a word of where the spawn is, the map starts at the land nearest to the middle.
@@ -450,7 +482,7 @@ fn main() ! Error {
     let times = Receiver<u64>()
     var site = Site {
         server: server, desk: Desk.new(dimensions, finished, room), web: web, name: name, spawn: spawn,
-        about: fixed("application/json", []), front: front, previews: previews,
+        about: fixed("application/json", []), front: front, called: called, previews: previews,
         behind_proxy: args.behind_proxy, timings: args.timings, pretends: pretends, web_at: web_at, waiting: Map(), held: Map(), going: PriorityQueue(), held_bytes: 0, alarm: times.sender(), rings_at: 0, batches: Map(), batch_count: 0, waits: Map(), sent: Map(), next_id: 0, names: Random.system(), listeners: [], events: Deque(), event_count: 0,
         run: "{unsafe { Timestamp.now() }.unix_ms}", heard_at: now, left_at: now, link: link, slider: none,
     }
@@ -565,10 +597,10 @@ impl Task for Sweeper {
 
 // What blocks are drawn with, from the first `count` archives. A pack that can't be used leaves the game's own
 // looks, as a map that starts is better than one that doesn't.
-fn make_front(zips: List<Jar>, count: usize, table: String, notes: mut List<String>) -> Front ! Error {
+fn make_front(zips: List<Jar>, count: usize, table: String, mods: (usize, usize), keep: List<String>, notes: mut List<String>) -> Front ! Error {
     var n = count
     loop {
-        let (front, why) = match isolate(|| front_or_why(zips, n, table)) {
+        let (front, why) = match isolate(|| front_or_why(zips, n, table, mods, keep)) {
             ok(r) => r,
             err(p) => (none, "{p.message}, at {p.location}"),
         }
@@ -579,8 +611,8 @@ fn make_front(zips: List<Jar>, count: usize, table: String, notes: mut List<Stri
     }
 }
 
-fn front_or_why(zips: List<Jar>, count: usize, table: String) -> (Front?, String) {
-    let all = match gather(zips, count) {
+fn front_or_why(zips: List<Jar>, count: usize, table: String, mods: (usize, usize), keep: List<String>) -> (Front?, String) {
+    let all = match gather(zips, count, mods, keep) {
         ok(g) => g,
         err(e) => return (none, "{e}"),
     }
@@ -1054,7 +1086,7 @@ impl Site {
             if about.value.id == "minecraft:overworld" { overworld = regions.copy() }
             all.push("\{\"id\":{quoted(about.value.id)},\"name\":{quoted(about.value.name)},\"sky\":{about.value.shape.sky},\"regions\":[{regions}]\}")
         }
-        let text = "\{\"name\":{quoted(self.name)},\"spawn\":[{self.spawn.0},{self.spawn.1},{self.spawn.2}],\"regions\":[{overworld}],{if self.pretends { "\"pretend\":true," } else { "" }}\"dimensions\":[{all.join(",")}],\"assets\":{self.front.addresses()}\}"
+        let text = "\{\"name\":{quoted(self.name)},\"spawn\":[{self.spawn.0},{self.spawn.1},{self.spawn.2}],\"regions\":[{overworld}],{if self.pretends { "\"pretend\":true," } else { "" }}\"dimensions\":[{all.join(",")}],\"assets\":{self.front.addresses()},\"called\":{self.called}\}"
         self.about = fixed("application/json", compress(text.to_bytes(), Format.Gzip, 6))
     }
 

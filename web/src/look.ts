@@ -53,8 +53,17 @@ export const AIR = 1;
 export const FLUID = 2;
 export const SOLID = 4;
 
+const called = new Map<string, string>();
+
+/** What mods call their blocks, which goes before what their IDs say. */
+export function callThem(names: Record<string, string> = {}) {
+  for (const [id, name] of Object.entries(names)) called.set(id, name);
+}
+
 /** `minecraft:oak_leaves` as people read it: Oak leaves. */
 export function plainName(id: string): string {
+  const name = called.get(id);
+  if (name) return name;
   const words = id.slice(id.indexOf(":") + 1).replace(/[_/]/g, " ");
   return words.charAt(0).toUpperCase() + words.slice(1);
 }
