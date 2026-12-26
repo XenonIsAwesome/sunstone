@@ -1,6 +1,6 @@
 // A tile's blocks turned into faces. Runs in workers, so the page never stops for it.
 import {
-  ACROSS, COLORS, CUT_PASS, DIM, FACING, FIRST, GLOWS, INNER, KIND, LEAVES, LOWERED, type Mesh, MORE, ODD, OPEN, OVER, PLACE_OF, SHADED, SIDES, SINK, SOLID_PASS, STEPS, TURN, TWIN, VARIED, WATER, WATER_PASS,
+  ACROSS, COLORS, CUT_PASS, DIM, FACING, FIRST, GLOWS, INNER, KIND, LEAVES, LOWERED, type Mesh, MORE, ODD, OPEN, OVER, PLACE_OF, SHADED, SIDES, SINK, SOLID_PASS, STEPS, THIN, TURN, TWIN, VARIED, WATER, WATER_PASS,
 } from "./faces/layout";
 import { Pile, Words } from "./faces/pile";
 import { FLUID, OPAQUE, SOLID } from "./look";
@@ -77,6 +77,9 @@ type Wall = [number, number, number, number];
 // and those it also lowers. The shaders work out how far from where they are.
 export const SWAY = /^minecraft:(mangrove_propagule|short_grass|fern|short_dry_grass|tall_dry_grass|tall_seagrass|dandelion|golden_dandelion|torchflower|poppy|blue_orchid|allium|azure_bluet|(red|orange|white|pink)_tulip|oxeye_daisy|cornflower|wither_rose|lily_of_the_valley|sunflower|lilac|rose_bush|peony|tall_grass|large_fern|pitcher_plant|bamboo_sapling|bamboo|warped_roots|nether_sprouts|crimson_roots|pointed_dripstone|sulfur_spike|small_dripleaf|hanging_roots|(open|closed)_eyeblossom)$/;
 export const SINKS = /^minecraft:(short_grass|fern|short_dry_grass|tall_dry_grass|small_dripleaf)$/;
+
+/** What isn't solid and still is the ground, or what's built to shut it out. */
+export const GROUND = /(farmland|dirt_path|_slab|_stairs)$/;
 
 const STEP = [[0, -1, 0], [0, 1, 0], [0, 0, -1], [0, 0, 1], [-1, 0, 0], [1, 0, 0]];
 
@@ -239,7 +242,7 @@ export class Mesher {
     const sway = !SWAY.test(name) ? 0 : /_dripstone$|_spike$/.test(name) ? 1 : 2;
     const sink = !SINKS.test(name) ? 0 : name.endsWith("dripleaf") ? 1 : 2;
     const looks = turning(baked);
-    made.looks = looks.quads.map((quads) => this.compile(made, quads, looks.turns, (sway << MORE) | (sink << SINK)));
+    made.looks = looks.quads.map((quads) => this.compile(made, quads, looks.turns, (sway << MORE) | (sink << SINK) | (made.solid || GROUND.test(name) ? 0 : THIN)));
     if (made.solid && made.looks.length === 1) {
       const [only] = made.looks;
       const sides = [0, 1, 2, 3, 4, 5].map((d) => only.find((p) => p.cube && p.cull === d));
@@ -273,6 +276,7 @@ export class Mesher {
             from = over;
           }
         }
+        else if (!kind.solid) look |= THIN;
         const words = [look, color(from) | (turns[q.cull] ? 0 : turn << TURN)];
         out.push(this.part((kind.leaves && q.pass === CUT_PASS ? LEAVES : FIRST[q.pass]) + PLACE_OF[q.cull], true, words, q.cull, q.cull, q.glow, tint(from)));
         continue;

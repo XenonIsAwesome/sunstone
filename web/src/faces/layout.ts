@@ -27,6 +27,14 @@ export const MORE = 18;
 export const SINK = 20;
 /** For a side with something laid over it, such as the grass on dirt. */
 export const OVER = 1 << 30;
+/**
+ * For what isn't solid, where the inside of the ground is drawn. A full side, such as the underside of a snow
+ * layer, is left where it is when it's all drawn further in, or it would come out the other side of what's
+ * thinner than that. A quad that's no side of a cube isn't drawn dark at all, unless its block is part of the
+ * ground (`GROUND` in mesh.ts): a machine's parts have no backs, and would show dark from behind.
+ * It's among the bits of `MORE`, which neither has for anything else, unless a side is `VARIED`.
+ */
+export const THIN = 1 << 29;
 /** For joined sides whose cells have light and shades of their own, kept beside the faces. */
 export const MIXED = 1 << 31;
 // The second has its colour in 24 bits, which of the biome's colours it takes instead in 3, and these.

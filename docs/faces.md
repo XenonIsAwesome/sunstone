@@ -51,6 +51,8 @@ Everything a tile needs is in its own memory. So workers need not agree on anyth
 | 30 | Has something laid over it | | |
 | 31 | Joined, with light and shades for each cell | | |
 
+Bit 29 of the first number marks what isn't solid, on a side that isn't turned by its place and on a quad. The dark inside of the ground uses it: such a side isn't drawn further in, and such a quad isn't drawn dark at all, unless its block is farmland, a path, a slab or stairs. Otherwise snow layers, composters and machines show black patches to someone walking.
+
 ### A quad
 
 Four corners and a look. A corner has its place in 64ths of a cell, 10 bits each way from 4 cells before its own, then its place on the texture in eighths of a pixel and which of the side's shades it takes.

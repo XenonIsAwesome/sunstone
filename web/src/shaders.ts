@@ -1,5 +1,5 @@
 // The shaders. Every place in them is relative to the camera, so far from 0, 0 is as steady as near.
-import { FACING, MORE } from "./faces/layout";
+import { FACING, MORE, OVER as LAID, THIN, VARIED } from "./faces/layout";
 import { FACE_LOOK, FACE_OUT, FACES, hardPixels, LEAFY, PIXEL, QUADS } from "./faces/shader";
 
 /** The texture unit each sampler reads from, the same in every program. A layer's own go on 0 and on 8 to 12. */
@@ -287,10 +287,10 @@ void main() {
   // A joined face goes a hair over its edges, so no light shows between it and the smaller ones beside it.
   vAt += fOut * length(vAt) * 2e-5;
   ${inside ? `vWide = all(lessThan(abs(fract(fAt.xz + 0.5) - 0.5), vec2(0.004))) ? 1.0 : 0.0;
-  if (uSunk < 1.0) {
+  if (uSunk < 1.0 && (fLook.x & ${(VARIED | LAID | THIN) >>> 0}u) != ${THIN >>> 0}u) {
     int side = int(fLook.x >> ${FACING}) & 7;
     vAt[side < 2 ? 1 : side < 4 ? 2 : 0] -= (side & 1) == 1 ? uSunk : -uSunk;
-  } else vAt.y -= fract(fAt.y - 0.004) - 0.01;` : ""}
+  } else if (uSunk >= 1.0) vAt.y -= fract(fAt.y - 0.004) - 0.01;` : ""}
 
   vShade = fShade;
   vLight = fLight;
@@ -430,6 +430,7 @@ void main() {
   float share = dither();
   if (share >= uInto || share < finer(vAt.xz)) discard;
   int side = int(vLook.x >> ${FACING}) & 7;
+  if (uParts > 0.5 && (vLook.x & ${THIN >>> 0}u) != 0u) discard;
   if (uParts > 1.5 && (side != 1 || vWide < 0.999)) discard;
   if (uParts > 0.5 && side != 1) {
     vec3 at = vAt + vec3(uPlace.x, uEyeHeight, uPlace.y);
