@@ -280,6 +280,24 @@ fn skull(name: str) -> List<Limb> {
     return head()
 }
 
+// A bed's half, as versions before beds had models of their own draw it: the mattress stood on end, and two
+// legs. It's laid down where it's placed.
+fn bed(at_head: bool) -> List<Limb> {
+    let quarter = PI / 2.0
+    if at_head {
+        return [
+            plain([box(0.0, 0.0, [0.0, 0.0, 0.0], [16.0, 16.0, 6.0])]),
+            limb(NOWHERE, [quarter, 0.0, quarter], [box(50.0, 6.0, [0.0, 6.0, 0.0], [3.0, 3.0, 3.0])]),
+            limb(NOWHERE, [quarter, 0.0, PI], [box(50.0, 18.0, [-16.0, 6.0, 0.0], [3.0, 3.0, 3.0])]),
+        ]
+    }
+    return [
+        plain([box(0.0, 22.0, [0.0, 0.0, 0.0], [16.0, 16.0, 6.0])]),
+        limb(NOWHERE, [quarter, 0.0, 0.0], [box(50.0, 0.0, [0.0, 6.0, -16.0], [3.0, 3.0, 3.0])]),
+        limb(NOWHERE, [quarter, 0.0, 3.0 * quarter], [box(50.0, 12.0, [-16.0, 6.0, -16.0], [3.0, 3.0, 3.0])]),
+    ]
+}
+
 fn flag(y: f64, z: f64) -> List<Limb> {
     return [limb([0.0, y, z], [-0.0125 * PI, 0.0, 0.0], [box(0.0, 0.0, [-10.0, 0.0, -2.0], [20.0, 40.0, 1.0])])]
 }
@@ -482,6 +500,11 @@ pub fn figures_of(state: State) -> List<List<Figure>> {
         }
         return [out]
     }
+    for (dye, _) in DYES {
+        if name != "{dye}_bed" { continue }
+        let place: List<Step> = [Step.Move(0.0, 9.0, 0.0), Step.Turn(0, 90.0), Step.Move(8.0, 8.0, 8.0), Step.Turn(2, 180.0 + to), Step.Move(-8.0, -8.0, -8.0)]
+        return [[figure("bed/{dye}", 64.0, bed(state.get("part") == some(String("head"))), place)]]
+    }
     if name.ends_with("_banner") {
         let hangs = name.ends_with("_wall_banner")
         let dye = name.trim_suffix(if hangs { "_wall_banner" } else { "_banner" })
@@ -560,6 +583,10 @@ pub fn skins() -> Map<String, Windows> {
     }
     let statue = cover(golems, 64.0)
     for (_, age) in AGES { put(mut out, "copper_golem/copper_golem{age}", 64.0, statue) }
+    var beds = bed(true)
+    for l in bed(false) { beds.push(l.copy()) }
+    let bedding = cover(beds, 64.0)
+    for (dye, _) in DYES { put(mut out, "bed/{dye}", 64.0, bedding) }
     var poles = pole()
     for l in wall_pole() { poles.push(l.copy()) }
     put(mut out, "banner/banner_base", 64.0, cover(poles, 64.0))

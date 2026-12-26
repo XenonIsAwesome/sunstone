@@ -652,7 +652,9 @@ impl Baker {
                     looks.push(quads)
                 }
             }
-            let figures = figures_of(state)
+            var figures = figures_of(state)
+            // Newer versions give beds a model, which then is all there is to them.
+            if state.name.ends_with("_bed") and not looks.is_empty() and not looks[0].is_empty() { figures = [] }
             if not figures.is_empty() {
                 let plain = self.particle(file)
                 let under = if looks.is_empty() { List<Raw>() } else { looks[0].copy() }
