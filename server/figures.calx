@@ -298,6 +298,15 @@ fn bed(at_head: bool) -> List<Limb> {
     ]
 }
 
+// A sign's board and post, as versions before signs had models of their own draw them.
+fn sign(post: bool) -> List<Limb> {
+    var boxes: List<Slab> = [box(0.0, 0.0, [-12.0, -14.0, -1.0], [24.0, 12.0, 2.0])]
+    if post { boxes.push(box(0.0, 14.0, [-1.0, -2.0, -1.0], [2.0, 14.0, 2.0])) }
+    return [plain(boxes)]
+}
+
+const WOODS: [str; 13] = ["oak", "spruce", "birch", "jungle", "acacia", "dark_oak", "mangrove", "cherry", "bamboo", "crimson", "warped", "pale_oak", "poplar"]
+
 fn flag(y: f64, z: f64) -> List<Limb> {
     return [limb([0.0, y, z], [-0.0125 * PI, 0.0, 0.0], [box(0.0, 0.0, [-10.0, 0.0, -2.0], [20.0, 40.0, 1.0])])]
 }
@@ -505,6 +514,14 @@ pub fn figures_of(state: State) -> List<List<Figure>> {
         let place: List<Step> = [Step.Move(0.0, 9.0, 0.0), Step.Turn(0, 90.0), Step.Move(8.0, 8.0, 8.0), Step.Turn(2, 180.0 + to), Step.Move(-8.0, -8.0, -8.0)]
         return [[figure("bed/{dye}", 64.0, bed(state.get("part") == some(String("head"))), place)]]
     }
+    for wood in WOODS {
+        let hangs = name == "{wood}_wall_sign"
+        if not hangs and name != "{wood}_sign" { continue }
+        var place: List<Step> = [Step.Move(8.0, 8.0, 8.0), Step.Turn(1, -(if hangs { to } else { number(state, "rotation") * 22.5 }))]
+        if hangs { place.push(Step.Move(0.0, -5.0, -7.0)) }
+        place.push(Step.Size(2.0 / 3.0, -2.0 / 3.0, -2.0 / 3.0))
+        return [[figure("signs/{wood}", 64.0, sign(not hangs), place)]]
+    }
     if name.ends_with("_banner") {
         let hangs = name.ends_with("_wall_banner")
         let dye = name.trim_suffix(if hangs { "_wall_banner" } else { "_banner" })
@@ -587,6 +604,8 @@ pub fn skins() -> Map<String, Windows> {
     for l in bed(false) { beds.push(l.copy()) }
     let bedding = cover(beds, 64.0)
     for (dye, _) in DYES { put(mut out, "bed/{dye}", 64.0, bedding) }
+    let lettered = cover(sign(true), 64.0)
+    for wood in WOODS { put(mut out, "signs/{wood}", 64.0, lettered) }
     var poles = pole()
     for l in wall_pole() { poles.push(l.copy()) }
     put(mut out, "banner/banner_base", 64.0, cover(poles, 64.0))

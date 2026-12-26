@@ -14,6 +14,7 @@ import std.nbt.{Tag, decode_any}
 import std.path
 import server.dimensions.{regions_in}
 import server.jar.{Jar}
+import server.obj.{from_mesh, materials}
 import server.states.{name_of}
 import server.world.{HEADER, entry, is_place, unpack}
 
@@ -31,6 +32,8 @@ pub struct Modded {
     pub table: String
     /// The files under `assets/` that are wanted from the mods' jars.
     pub keep: List<String>
+    /// Models that take the place of the jars': those with parts added, and meshes made into models.
+    pub models: List<(String, String)>
     /// What each added block is called, as a JSON object by its ID.
     pub called: String
     pub notes: List<String>
@@ -88,6 +91,11 @@ impl Shelf {
             }
         }
         return none
+    }
+
+    fn text(self, name: String) -> String? {
+        let bytes = self.file(name) else { return none }
+        return String.from_utf8(bytes)
     }
 
     fn json(self, name: String) -> Json? {
@@ -439,6 +447,152 @@ fn blocks_in(folders: List<String>, known: Set<String>) -> Found {
     return found
 }
 
+// A box as the game tells it apart from another: where it is and how it's turned.
+fn shape_of(e: Json) -> String {
+    return "{e.get("from") ?? Json.Null} {e.get("to") ?? Json.Null} {e.get("rotation") ?? Json.Null}"
+}
+
+// The boxes a block's item has besides the block's own, where it has all of those and more. Mods often
+// draw what moves from code, and then the item's model is the only one that shows the whole of it.
+fn left_over(block: Model, item: Model) -> List<Json> {
+    var there = Set<String>()
+    for e in item.elements { there.insert(shape_of(e)) }
+    var had = Set<String>()
+    for e in block.elements { had.insert(shape_of(e)) }
+    var out: List<Json> = []
+    if had.is_empty() { return out }
+    for shape in had {
+        if not there.contains(shape) { return out }
+    }
+    for e in item.elements {
+        if not had.contains(shape_of(e)) { out.push(e.copy()) }
+    }
+    return out
+}
+
+fn textured(textures: Map<String, String>, elements: List<Json>) -> String {
+    var named = LinkedMap<String, Json>()
+    for (key, value) in textures { named.insert(key.copy(), Json.Str(value.copy())) }
+    var out = LinkedMap<String, Json>()
+    out.insert(String("textures"), Json.Object(named))
+    out.insert(String("elements"), Json.Array(elements.copy()))
+    return "{Json.Object(out)}"
+}
+
+// The model a part names, made ready: a mesh is made into a model here. Says whether it can be drawn.
+fn take_part(shelf: Shelf, id: String, added: mut Modded) -> bool {
+    var taken = Set<String>()
+    let m = shelf.model(id, mut taken) else { return false }
+    keep_textures(m, mut taken)
+    for f in taken { added.keep.push(f.copy()) }
+    if not m.loader { return not m.elements.is_empty() }
+    let made = mesh_of(shelf, id, m.textures) else { return false }
+    added.models.push((id.copy(), made))
+    return true
+}
+
+// The model `id` made from its mesh, if it names one with NeoForge's loader for those.
+fn mesh_of(shelf: Shelf, id: String, textures: Map<String, String>) -> String? {
+    let v = shelf.json(asset(id, "models", "json")) else { return none }
+    if (v.get("loader") ?? Json.Null).as_str() != some(String("neoforge:obj")) { return none }
+    let at = (v.get("model") ?? Json.Null).as_str() else { return none }
+    let (space, file) = at.split_once(":") ?? (String("minecraft"), at.copy())
+    let obj = shelf.text("assets/{space}/{file}") else { return none }
+    var mtl = String()
+    for line in obj.split("\n") {
+        if line.starts_with("mtllib ") {
+            var steps = file.split("/")
+            let last = steps.pop() ?? String()
+            let folder = file[0..file.len() - last.len()]
+            mtl = shelf.text("assets/{space}/{folder}{line[7..line.len()].trim()}") ?? String()
+        }
+    }
+    return from_mesh(obj, materials(mtl), textures, v.get("flip_v") == some(Json.Bool(true)))
+}
+
+// Adds to each of a block's models what's drawn with it: what `extras` lists, or else what only the
+// block's item shows. Where neither says anything and the mod has models lying by that nothing uses,
+// that's told, as they may be parts.
+fn add_parts(shelf: Shelf, name: String, states: Json, extras: Json, done: mut Set<String>, added: mut Modded) {
+    let used = all_models(states)
+    var found = false
+    for id in used {
+        let base = spaced(id)
+        var taken = Set<String>()
+        let m = shelf.model(base, mut taken) else { continue }
+        var parts: List<Json> = []
+        if let listed = extras.get(base) {
+            found = true
+            if done.contains(base) { continue }
+            if let Json.Array(all) = listed {
+                for p in all {
+                    let part = (p.get("model") ?? Json.Null).as_str() ?? String()
+                    if take_part(shelf, spaced(part), mut added) {
+                        parts.push(p.copy())
+                    } else {
+                        added.notes.push("The part {part} of {name} can't be read.")
+                    }
+                }
+            }
+        // Only a block that's one shape in all its states, or what one state has would turn up in another.
+        } else if used.len() == 1 and states.get("multipart") == none {
+            let (space, block) = name.split_once(":") ?? (String("minecraft"), name.copy())
+            var seen = Set<String>()
+            let item = shelf.model("{space}:item/{block}", mut seen) else { continue }
+            let rest = left_over(m, item)
+            if item.loader { continue }
+            if rest.is_empty() {
+                // An item with more to it that isn't the block with more added says something's there, not what.
+                if item.elements.len() > m.elements.len() and not m.elements.is_empty() {
+                    added.notes.push("{name} may be missing parts that its mod draws itself: its item's model has more to it than the block's. See data/parts.json.")
+                    found = true
+                }
+                continue
+            }
+            found = true
+            if done.contains(base) { continue }
+            let extra = "{space}:block/sunstone_parts/{block}"
+            keep_textures(item, mut seen)
+            for f in seen { added.keep.push(f.copy()) }
+            added.models.push((extra.copy(), textured(item.textures, rest)))
+            var part = LinkedMap<String, Json>()
+            part.insert(String("model"), Json.Str(extra))
+            parts.push(Json.Object(part))
+        }
+        if parts.is_empty() { continue }
+        // A mesh that's been made into a model is what the parts go with.
+        var whole = shelf.json(asset(base, "models", "json")) ?? Json.Null
+        for (made, body) in added.models {
+            if made == base {
+                if let ok(v) = parse(body) { whole = v }
+            }
+        }
+        if let Json.Object(members) = whole {
+            var out = members.copy()
+            out.insert(String("parts"), Json.Array(parts))
+            added.models.push((base.copy(), "{Json.Object(out)}"))
+            done.insert(base.copy())
+        }
+    }
+    if not found { tell_of_parts(shelf, name, used, mut added) }
+}
+
+fn tell_of_parts(shelf: Shelf, name: String, used: List<String>, added: mut Modded) {
+    let (space, block) = name.split_once(":") ?? (String("minecraft"), name.copy())
+    let folder = "assets/{space}/models/block/{block}/"
+    var spare: List<String> = []
+    for z in shelf.zips {
+        for i in 0..z.len() {
+            let file = z.name(i)
+            if not file.starts_with(folder) or not file.ends_with(".json") { continue }
+            let short = file[folder.len()..file.len() - 5]
+            if short.starts_with("item") or used.contains("{space}:block/{block}/{short}") { continue }
+            spare.push(short.copy())
+        }
+    }
+    if not spare.is_empty() { added.notes.push("{name} may be missing parts that its mod draws itself. Unused models of its: {spare.join(", ")}. See data/parts.json.") }
+}
+
 // What a mod's language file calls a block.
 fn called(mods: Shelf, name: String) -> String? {
     let (space, id) = name.split_once(":") else { return none }
@@ -448,7 +602,7 @@ fn called(mods: Shelf, name: String) -> String? {
 
 /// Adds to `table`, the text of data/blocks.json, each block of the mods in `mods` that the region files
 /// in `folders` have. `client` is the game's own jar, which mods' models build on.
-pub fn add_mods(table: String, mods: List<String>, client: String, folders: List<String>) -> Modded ! Error {
+pub fn add_mods(table: String, mods: List<String>, client: String, folders: List<String>, written: String = String()) -> Modded ! Error {
     var shelf = Shelf { zips: [], mods: mods.len(), opaque: Map() }
     for file in mods {
         match Jar.open(file) {
@@ -475,8 +629,11 @@ pub fn add_mods(table: String, mods: List<String>, client: String, folders: List
     var known = Set<String>()
     for b in blocks { known.insert((b.at(0) ?? Json.Null).as_str() ?? String()) }
 
-    var added = Modded { table: String(), keep: [], called: String(), notes: [] }
+    var added = Modded { table: String(), keep: [], models: [], called: String(), notes: [] }
     var names = LinkedMap<String, Json>()
+    var extras = Json.Object(LinkedMap())
+    if not written.is_empty() { extras = try parse(written).context("data/parts.json isn't JSON") }
+    var done = Set<String>()
     var count: usize = 0
     let found = blocks_in(folders, known)
     var order: List<String> = []
@@ -496,9 +653,19 @@ pub fn add_mods(table: String, mods: List<String>, client: String, folders: List
         var whole = true
         for id in all_models(states) {
             if let m = shelf.model(id, mut taken) {
-                if m.loader { added.notes.push("{name} is drawn by its mod's own code, so it may look wrong.") }
                 keep_textures(m, mut taken)
-                models.insert(id.copy(), m)
+                var ready = m
+                if ready.loader {
+                    if let mesh = mesh_of(shelf, spaced(id), ready.textures) {
+                        added.models.push((spaced(id), mesh))
+                        // It's drawn, and closes nothing: a mesh has no boxes to tell that by.
+                        ready.elements = [Json.Object(LinkedMap())]
+                        ready.loader = false
+                    } else {
+                        added.notes.push("{name} is drawn by its mod's own code, so it may look wrong.")
+                    }
+                }
+                models.insert(id.copy(), ready)
             } else {
                 whole = false
             }
@@ -584,6 +751,7 @@ pub fn add_mods(table: String, mods: List<String>, client: String, folders: List
             listed.push(Json.Array([Json.Str(p.0.copy()), Json.Int(i64.wrap(strides[i])), Json.Array(p.1.map(|v| Json.Str(v.copy())))]))
         }
         blocks.push(Json.Array([Json.Str(name.copy()), Json.Int(i64.wrap(first)), Json.Int(i64.wrap(first)), Json.Array(listed)]))
+        add_parts(shelf, name, states, extras, mut done, mut added)
         added.keep.push(file)
         for f in taken { added.keep.push(f.copy()) }
         if let word = called(shelf, name) { names.insert(name.copy(), Json.Str(word)) }

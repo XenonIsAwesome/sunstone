@@ -1,0 +1,99 @@
+/// A mesh some mods' blocks have in place of a model of boxes, as NeoForge's `obj` loader reads it, turned
+/// into a model of single faces that server.bake takes.
+module server.obj
+
+import std.json.{Json}
+
+fn number(text: String) -> f64 {
+    return f64.parse(text) ?? 0.0
+}
+
+// The words of a line, however many spaces are between them.
+fn words(line: String) -> List<String> {
+    var out: List<String> = []
+    for w in line.split(" ") {
+        let t = w.trim()
+        if not t.is_empty() { out.push(t.copy()) }
+    }
+    return out
+}
+
+/// The texture each material of an `.mtl` file is painted with, such as `#planks`.
+pub fn materials(mtl: String) -> Map<String, String> {
+    var out = Map<String, String>()
+    var named = String()
+    for line in mtl.split("\n") {
+        let w = words(line)
+        if w.len() < 2 { continue }
+        if w[0] == "newmtl" { named = w[1].copy() }
+        if w[0] == "map_Kd" { out.insert(named.copy(), w[1].copy()) }
+    }
+    return out
+}
+
+// Which of a list an index in a face means: from 1, or from the end if it's below 0.
+fn at(index: String, len: usize) -> usize? {
+    let n = i64.parse(index) else { return none }
+    let i = if n < 0 { i64.wrap(len) + n } else { n - 1 }
+    if i < 0 or usize.wrap(i) >= len { return none }
+    return some(usize.wrap(i))
+}
+
+/// The faces of a mesh as a model's JSON with `textures`, or nothing where there are none. A face of more
+/// than four corners is cut into triangles.
+pub fn from_mesh(obj: String, painted: Map<String, String>, textures: Map<String, String>, flip_v: bool) -> String? {
+    var points: List<[f64; 3]> = []
+    var spots: List<[f64; 2]> = []
+    var faces: List<Json> = []
+    var texture = String()
+    for line in obj.split("\n") {
+        let w = words(line)
+        if w.len() < 2 { continue }
+        if w[0] == "v" and w.len() >= 4 { points.push([number(w[1]) * 16.0, number(w[2]) * 16.0, number(w[3]) * 16.0]) }
+        if w[0] == "vt" and w.len() >= 3 { spots.push([number(w[1]), number(w[2])]) }
+        if w[0] == "usemtl" {
+            texture = String()
+            if let t = painted.find(w[1]) { texture = t.copy() }
+        }
+        if w[0] != "f" or w.len() < 4 or texture.is_empty() { continue }
+        let count = w.len() - 1
+        var start: usize = 1
+        while start + 1 < count {
+            // Four corners as they are, and anything else as a fan of triangles, each with its last twice.
+            let picked: [usize; 4] = if count == 4 { [0, 1, 2, 3] } else { [0, start, start + 1, start + 1] }
+            var corners: List<Json> = []
+            var uv: List<Json> = []
+            var whole = true
+            for k in picked {
+                let parts = w[k + 1].split("/")
+                let p = at(parts[0], points.len()) else {
+                    whole = false
+                    break
+                }
+                for n in 0usize..3 { corners.push(Json.Float(points[p][n])) }
+                var spot: [f64; 2] = [0.0, 0.0]
+                if parts.len() > 1 {
+                    if let t = at(parts[1], spots.len()) { spot = spots[t] }
+                }
+                uv.push(Json.Float(spot[0] * 16.0))
+                uv.push(Json.Float((if flip_v { 1.0 - spot[1] } else { spot[1] }) * 16.0))
+            }
+            if whole {
+                var face = LinkedMap<String, Json>()
+                face.insert(String("corners"), Json.Array(corners))
+                face.insert(String("uv"), Json.Array(uv))
+                face.insert(String("texture"), Json.Str(texture.copy()))
+                faces.push(Json.Object(face))
+            }
+            if count == 4 { break }
+            start += 1
+        }
+    }
+    if faces.is_empty() { return none }
+    var named = LinkedMap<String, Json>()
+    for (key, value) in textures { named.insert(key.copy(), Json.Str(value.copy())) }
+    var out = LinkedMap<String, Json>()
+    out.insert(String("textures"), Json.Object(named))
+    out.insert(String("elements"), Json.Array(faces))
+    return some("{Json.Object(out)}")
+}

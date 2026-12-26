@@ -284,18 +284,22 @@ fn prepare(args: Args) -> Prepared ! Error {
         let packs = try open_packs(looks, args.world)
         for d in find_dimensions(args.world, packs) { dimensions.push(Shared(d.copy())) }
         var keep: List<String> = []
+        var changed: List<(String, String)> = []
         if not mods.is_empty() {
             var folders: List<String> = []
             for d in dimensions {
                 if args.show_nether or d.value.shape.sky { folders.push(d.value.folder.copy()) }
             }
-            let added = try add_mods(table, mods, jar, folders)
+            let listed = path.join(data, "parts.json")
+            let parts = if is_file(listed) { (try read_text(listed)) ?? String() } else { String() }
+            let added = try add_mods(table, mods, jar, folders, parts)
+            changed = added.models.copy()
             table = added.table.copy()
             called = added.called.copy()
             keep = added.keep.copy()
             notes.extend(added.notes.copy())
         }
-        try make_front(packs.zips, looks.len(), table, (1, 1 + mods.len()), keep, mut notes)
+        try make_front(packs.zips, looks.len(), table, (1, 1 + mods.len()), keep, changed, mut notes)
     }
     let states = Shared(try read_states(table))
     // Making those took many times what they are, and the mobs' looks come next.
@@ -597,10 +601,10 @@ impl Task for Sweeper {
 
 // What blocks are drawn with, from the first `count` archives. A pack that can't be used leaves the game's own
 // looks, as a map that starts is better than one that doesn't.
-fn make_front(zips: List<Jar>, count: usize, table: String, mods: (usize, usize), keep: List<String>, notes: mut List<String>) -> Front ! Error {
+fn make_front(zips: List<Jar>, count: usize, table: String, mods: (usize, usize), keep: List<String>, changed: List<(String, String)>, notes: mut List<String>) -> Front ! Error {
     var n = count
     loop {
-        let (front, why) = match isolate(|| front_or_why(zips, n, table, mods, keep)) {
+        let (front, why) = match isolate(|| front_or_why(zips, n, table, mods, keep, changed)) {
             ok(r) => r,
             err(p) => (none, "{p.message}, at {p.location}"),
         }
@@ -611,11 +615,12 @@ fn make_front(zips: List<Jar>, count: usize, table: String, mods: (usize, usize)
     }
 }
 
-fn front_or_why(zips: List<Jar>, count: usize, table: String, mods: (usize, usize), keep: List<String>) -> (Front?, String) {
-    let all = match gather(zips, count, mods, keep) {
+fn front_or_why(zips: List<Jar>, count: usize, table: String, mods: (usize, usize), keep: List<String>, changed: List<(String, String)>) -> (Front?, String) {
+    var all = match gather(zips, count, mods, keep) {
         ok(g) => g,
         err(e) => return (none, "{e}"),
     }
+    for (id, body) in changed { all.models.insert(id.copy(), body.copy()) }
     return match make_ready(all, table) {
         ok(r) => (some(Front.new(r)), String()),
         err(e) => (none, "{e}"),

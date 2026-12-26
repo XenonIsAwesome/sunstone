@@ -1,0 +1,16 @@
+{
+  "create:block/gearbox/block": [
+    { "model": "create:block/shaft_half" },
+    { "model": "create:block/shaft_half", "y": 90 },
+    { "model": "create:block/shaft_half", "y": 180 },
+    { "model": "create:block/shaft_half", "y": 270 }
+  ],
+  "create:block/mechanical_press/block": [
+    { "model": "create:block/mechanical_press/head" },
+    { "model": "create:block/shaft_half" },
+    { "model": "create:block/shaft_half", "y": 180 }
+  ],
+  "create:block/water_wheel/block": [
+    { "model": "create:block/water_wheel/wheel" }
+  ]
+}

@@ -9,7 +9,7 @@ import std.image.{Color, Image, Kind}
 import std.nbt.{Tag}
 import std.nbt.region.{RegionFile}
 import std.zip.{Writer}
-import server.mods.{add_mods}
+import server.mods.{Modded, add_mods}
 import server.states.{SHUT, SOLID, States, UNKNOWN, read_states}
 
 const TABLE: str = "\{\"flags\":[1,4],\"closes\":[0,63],\"covers\":[0,63],\"blocks\":[[\"minecraft:air\",0,0,[]],[\"minecraft:stone\",1,1,[]]]\}"
@@ -127,4 +127,113 @@ fn every_shape_of_palette_is_read() {
     assert(states.closes[usize(newer.first) + 1] == SHUT)
     assert(states.by_name.contains(String("m:text")))
     assert(not states.by_name.contains(String("m:some_biome")))
+}
+
+fn element(from: str, to: str) -> String {
+    return "\{\"from\":{from},\"to\":{to},\"faces\":\{\"up\":\{\"texture\":\"#all\"\}\}\}"
+}
+
+fn shaped(elements: List<String>) -> String {
+    return "\{\"textures\":\{\"all\":\"m:block/full\"\},\"elements\":[{elements.join(",")}]\}"
+}
+
+// The files of one block called `machine`, with its item's model.
+fn machine(item: List<String>) -> List<(String, String)> {
+    return [
+        (String("assets/m/blockstates/machine.json"), String("\{\"variants\":\{\"\":\{\"model\":\"m:block/machine\"\}\}\}")),
+        (String("assets/m/models/block/machine.json"), shaped([element("[0,0,0]", "[16,8,16]")])),
+        (String("assets/m/models/item/machine.json"), shaped(item)),
+    ]
+}
+
+// What the mods add to a world that only has the block `name`.
+fn added_to(name: str, files: List<(String, String)>, parts: str) -> Modded ! Error {
+    let folder = "{temp_dir()!}/sunstone-parts-test-{name.replace(":", "-")}-{files.len()}-{files[files.len() - 1].1.len()}"
+    try make_dir_all("{folder}/region")
+    let mod_jar = try jar(folder, "mod", files)
+    let client = try jar(folder, "client", [])
+    var entry = LinkedMap<String, Tag>()
+    entry.insert(String("Name"), Tag.String(String(name)))
+    var states = LinkedMap<String, Tag>()
+    states.insert(String("palette"), Tag.List([Tag.Compound(entry)]))
+    var section = LinkedMap<String, Tag>()
+    section.insert(String("block_states"), Tag.Compound(states))
+    var root = LinkedMap<String, Tag>()
+    root.insert(String("sections"), Tag.List([Tag.Compound(section)]))
+    var region = try RegionFile.open("{folder}/region/r.0.0.mca")
+    try region.write(0, 0, Tag.Compound(root))
+    try region.close()
+    let out = try add_mods(String(TABLE), [mod_jar], client, ["{folder}/region"], String(parts))
+    try remove_dir_all(folder)
+    return out
+}
+
+fn model_of(added: Modded, id: str) -> String? {
+    for (name, body) in added.models {
+        if name == id { return some(body.copy()) }
+    }
+    return none
+}
+
+@test
+fn an_item_with_more_than_the_block_gives_the_parts() {
+    let added = added_to("m:machine", machine([element("[0,0,0]", "[16,8,16]"), element("[4,8,4]", "[12,16,12]")]), "")!
+    let block = model_of(added, "m:block/machine") else { panic("no parts") }
+    assert(block.contains("m:block/sunstone_parts/machine"))
+    let extra = model_of(added, "m:block/sunstone_parts/machine") else { panic("no part model") }
+    assert(extra.contains("[4,8,4]") and not extra.contains("[16,8,16]"))
+    // What hides what is still the block's own shape.
+    let states = read_states(added.table)!
+    let b = states.by_name.find("m:machine") else { panic("no block") }
+    assert(states.closes[usize(b.first)] == 0)
+}
+
+@test
+fn an_item_of_another_shape_gives_none() {
+    let added = added_to("m:machine", machine([element("[4,0,4]", "[12,16,12]")]), "")!
+    assert(added.models.is_empty())
+}
+
+@test
+fn a_listed_mesh_is_read() {
+    var files = machine([element("[4,0,4]", "[12,16,12]")])
+    files.push((String("assets/m/models/block/wheel.json"), String("\{\"loader\":\"neoforge:obj\",\"flip_v\":true,\"model\":\"m:models/block/wheel.obj\",\"textures\":\{\"wood\":\"m:block/full\"\}\}")))
+    files.push((String("assets/m/models/block/wheel.obj"), String("mtllib wheel.mtl\nv 0 0 0\nv 0 0 1\nv 1 0 1\nvt 0 0\nvt 0 1\nvt 1 1\nusemtl plank\nf 1/1 2/2 3/3\n")))
+    files.push((String("assets/m/models/block/wheel.mtl"), String("newmtl plank\nmap_Kd #wood\n")))
+    let added = added_to("m:machine", files, "\{\"m:block/machine\":[\{\"model\":\"m:block/wheel\",\"y\":90\}]\}")!
+    let wheel = model_of(added, "m:block/wheel") else { panic("the mesh wasn't read") }
+    assert(wheel.contains("corners") and wheel.contains("#wood"))
+    assert((model_of(added, "m:block/machine") ?? String()).contains("m:block/wheel"))
+    assert(added.keep.contains(String("assets/m/textures/block/full.png")))
+}
+
+// A mod's block whose own model is a mesh, with a part that may be listed for it.
+fn meshed() -> List<(String, String)> {
+    return [
+        (String("assets/m/blockstates/machine.json"), String("\{\"variants\":\{\"\":\{\"model\":\"m:block/machine\"\}\}\}")),
+        (String("assets/m/models/block/machine.json"), String("\{\"loader\":\"neoforge:obj\",\"model\":\"m:models/block/mesh.obj\",\"textures\":\{\"wood\":\"m:block/full\"\}\}")),
+        (String("assets/m/models/block/mesh.obj"), String("mtllib mesh.mtl\nv 0 0 0\nv 0 0 1\nv 1 0 1\nvt 0 0\nusemtl plank\nf 1/1 2/1 3/1\n")),
+        (String("assets/m/models/block/mesh.mtl"), String("newmtl plank\nmap_Kd #wood\n")),
+        (String("assets/m/models/block/extra.json"), shaped([element("[4,8,4]", "[12,16,12]")])),
+    ]
+}
+
+@test
+fn a_block_that_is_a_mesh_is_drawn_and_closes_nothing() {
+    let added = added_to("m:machine", meshed(), "")!
+    assert((model_of(added, "m:block/machine") ?? String()).contains("corners"))
+    let states = read_states(added.table)!
+    let b = states.by_name.find("m:machine") else { panic("no block") }
+    assert(states.closes[usize(b.first)] == 0)
+}
+
+@test
+fn a_mesh_keeps_its_faces_when_parts_are_added() {
+    let added = added_to("m:machine", meshed(), "\{\"m:block/machine\":[\{\"model\":\"m:block/extra\"\}]\}")!
+    // The last of a name is the one that's used.
+    var last = String()
+    for (name, body) in added.models {
+        if name == "m:block/machine" { last = body.copy() }
+    }
+    assert(last.contains("corners") and last.contains("m:block/extra"))
 }

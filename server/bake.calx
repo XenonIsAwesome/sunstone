@@ -87,6 +87,8 @@ struct Flat {
     textures: Map<String, String>
     // Which of the lists of elements it has. The first is empty.
     elements: usize
+    // What else is drawn with it, each a model and how it's turned before the block is.
+    parts: List<(String, [f64; 3])>
 }
 
 // The most often a look can be in its set, whatever weight a pack gives it.
@@ -360,7 +362,11 @@ fn lay(layers: Layers, missing: mut LinkedMap<String, String>, out: mut List<Qua
     }
 }
 
-fn element(e: Json, textures: Map<String, String>, choice: Choice, layers: Layers, missing: mut LinkedMap<String, String>, out: mut List<Quad>) {
+fn element(e: Json, textures: Map<String, String>, choice: Choice, first: [f64; 3], layers: Layers, missing: mut LinkedMap<String, String>, out: mut List<Quad>) {
+    if e.get("corners") != none {
+        single(e, textures, choice, first, layers, mut missing, mut out)
+        return
+    }
     let r = e.get("rotation") ?? Json.Null
     let from = three(e, "from") ?? ZERO
     let to = three(e, "to") ?? ZERO
@@ -396,7 +402,7 @@ fn element(e: Json, textures: Map<String, String>, choice: Choice, layers: Layer
                 if stretch != 1.0 and i32.wrap(k) != axis { p[k] = hinge[k] + (p[k] - hinge[k]) * stretch }
             }
             for (k, angle) in turns { p = turned(p, k, angle, hinge) }
-            p = whole(p, choice.turn, MIDDLE)
+            p = whole(whole(p, first, MIDDLE), choice.turn, MIDDLE)
             for k in 0usize..3 { at[i * 3 + k] = f32.nearest(p[k] / 16.0) }
             let k = (i + spin) % 4
             uv[i * 2] = f32.nearest(if k < 2 { uvs[0] } else { uvs[2] })
@@ -405,7 +411,7 @@ fn element(e: Json, textures: Map<String, String>, choice: Choice, layers: Layer
         let straight = NORMALS[usize.wrap(faced)]
         var n = straight
         for (k, angle) in turns { n = turned(n, k, angle, ZERO) }
-        let dir = facing(whole(n, choice.turn, ZERO))
+        let dir = facing(whole(whole(n, first, ZERO), choice.turn, ZERO))
         if choice.locked and choice.turn != ZERO {
             // A locked texture lies as if the block hadn't been turned: each point of it goes where the
             // turn takes its place on the face.
@@ -418,7 +424,7 @@ fn element(e: Json, textures: Map<String, String>, choice: Choice, layers: Layer
         }
         let hidden = text(f, "cullface")
         let side = side_named(if hidden == "bottom" { String("down") } else { hidden })
-        let cull = if side < 0 { -1 } else { facing(whole(NORMALS[usize.wrap(side)], choice.turn, ZERO)) }
+        let cull = if side < 0 { -1 } else { facing(whole(whole(NORMALS[usize.wrap(side)], first, ZERO), choice.turn, ZERO)) }
         let level = e.get("shade") == some(Json.Bool(false)) or text(e, "shade_direction_override") == "up"
         let q = Quad {
             at: at, uv: uv, layer: -1, tint: i32.saturate(number(f, "tintindex", -1.0)), color: 0, dir: if level { UP } else { dir }, cull: cull, shade: not level,
@@ -426,6 +432,33 @@ fn element(e: Json, textures: Map<String, String>, choice: Choice, layers: Layer
         }
         lay(layers, mut missing, mut out, spaced(texture), choice.model, q, String())
     }
+}
+
+// One face of a mesh: its four corners, and where each is on its texture.
+fn single(e: Json, textures: Map<String, String>, choice: Choice, first: [f64; 3], layers: Layers, missing: mut LinkedMap<String, String>, out: mut List<Quad>) {
+    let named = text(e, "texture")
+    let texture = resolve(textures, named) else {
+        missing.insert(named, choice.model.copy())
+        return
+    }
+    let corners = e.get("corners") ?? Json.Null
+    let spots = e.get("uv") ?? Json.Null
+    var made: [[f64; 3]; 4] = [ZERO; 4]
+    var at: [f32; 12] = [0.0f32; 12]
+    var uv: [f32; 8] = [0.0f32; 8]
+    for i in 0usize..4 {
+        var p = ZERO
+        for k in 0usize..3 { p[k] = (corners.at(i * 3 + k) ?? Json.Null).as_f64() ?? 0.0 }
+        made[i] = whole(whole(p, first, MIDDLE), choice.turn, MIDDLE)
+        for k in 0usize..3 { at[i * 3 + k] = f32.nearest(made[i][k] / 16.0) }
+        for k in 0usize..2 { uv[i * 2 + k] = f32.nearest((spots.at(i * 2 + k) ?? Json.Null).as_f64() ?? 0.0) }
+    }
+    let (a, b, c) = (made[0], made[1], made[2])
+    let p = [b[0] - a[0], b[1] - a[1], b[2] - a[2]]
+    let q = [c[0] - b[0], c[1] - b[1], c[2] - b[2]]
+    let dir = facing([p[1] * q[2] - p[2] * q[1], p[2] * q[0] - p[0] * q[2], p[0] * q[1] - p[1] * q[0]])
+    let quad = Quad { at: at, uv: uv, layer: -1, tint: -1, color: 0, dir: dir, cull: -1, shade: true, glow: false, pass: -1 }
+    lay(layers, mut missing, mut out, spaced(texture), choice.model, quad, String())
 }
 
 fn figure_quads(f: Figure, plain: String, layers: Layers, missing: mut LinkedMap<String, String>, out: mut List<Quad>) {
@@ -508,7 +541,7 @@ impl Baker {
     fn flatten(mut self, id: String, depth: usize) -> usize {
         let key = spaced(id)
         if let had = self.flat.get(key) { return had }
-        var made = Flat { textures: Map(), elements: 0 }
+        var made = Flat { textures: Map(), elements: 0, parts: [] }
         var m = Json.Null
         if let body = self.models.find(key) {
             if let ok(v) = parse(body) { m = v }
@@ -519,6 +552,9 @@ impl Baker {
                 self.elements.push(all)
                 made.elements = self.elements.len() - 1
             }
+        }
+        if let Json.Array(all) = m.get("parts") ?? Json.Null {
+            for p in all { made.parts.push((text(p, "model"), [number(p, "x", 0.0), number(p, "y", 0.0), number(p, "z", 0.0)])) }
         }
         let parent = text(m, "parent")
         // One that's its own parent, however far up, would go on for ever.
@@ -540,7 +576,14 @@ impl Baker {
         if let had = self.made.find(key) { return had.copy() }
         let k = self.flatten(choice.model, 0)
         var out: List<Quad> = []
-        for e in self.elements[self.flats[k].elements] { element(e, self.flats[k].textures, choice, self.layers, mut self.missing, mut out) }
+        for e in self.elements[self.flats[k].elements] { element(e, self.flats[k].textures, choice, ZERO, self.layers, mut self.missing, mut out) }
+        let others = self.flats[k].parts.copy()
+        for (model, turn) in others {
+            // A part turns with its block, and so its texture does too.
+            let with = Choice { model: model.copy(), turn: choice.turn, locked: false, weight: 1 }
+            let p = self.flatten(model, 0)
+            for e in self.elements[self.flats[p].elements] { element(e, self.flats[p].textures, with, turn, self.layers, mut self.missing, mut out) }
+        }
         let ids = self.keep(out)
         self.made.insert(key, ids.copy())
         return ids
@@ -654,7 +697,7 @@ impl Baker {
             }
             var figures = figures_of(state)
             // Newer versions give beds a model, which then is all there is to them.
-            if state.name.ends_with("_bed") and not looks.is_empty() and not looks[0].is_empty() { figures = [] }
+            if (state.name.ends_with("_bed") or state.name.ends_with("_sign")) and not looks.is_empty() and not looks[0].is_empty() { figures = [] }
             if not figures.is_empty() {
                 let plain = self.particle(file)
                 let under = if looks.is_empty() { List<Raw>() } else { looks[0].copy() }

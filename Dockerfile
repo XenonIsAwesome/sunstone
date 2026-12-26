@@ -31,7 +31,7 @@ WORKDIR /app
 COPY --from=server /sunstone ./
 COPY --from=jar /client.jar ./
 COPY --from=web /src/web/dist web/dist
-COPY data/blocks.json data/
+COPY data/blocks.json data/parts.json data/
 USER 1000:1000
 ENTRYPOINT ["./sunstone", "/world", "--jar", "client.jar"]
 # compose.yml adds --mods, with the folder it mounts there.
