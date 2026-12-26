@@ -12,6 +12,8 @@ import server.chunk.{Chunk}
 import server.dimensions.{Dimension}
 import server.levels.{COARSEST, join, summaries}
 import server.mobs.{mobs_in}
+import server.sable.{ships_in, sublevels_beside}
+import server.signs.{signs_in}
 import server.overview.{overview, patch_indoors, patch_of}
 import server.states.{States}
 import server.tile.{Volume, any_inside, is_inside}
@@ -220,7 +222,10 @@ impl Maker {
         if done.torn or not any_inside(chunks) { return [] }
         self.volume.fill(chunks, self.states.value, job.dimension.value.shape)
         self.volume.see(self.states.value, job.dimension.value.shape)
-        let (list, is_whole) = mobs_in(self.volume, job.dimension.value.folder, job.x, job.z)
+        var ships: List<String> = []
+        ships_in(self.volume, sublevels_beside(job.dimension.value.folder), self.states.value, job.dimension.value.shape.low, job.x, job.z, mut ships)
+        signs_in(self.volume, job.dimension.value.folder, job.x, job.z, mut ships)
+        let (list, is_whole) = mobs_in(self.volume, job.dimension.value.folder, job.x, job.z, ships)
         // Without the mobs of a chunk that's just being saved, it's good until it's asked for again.
         if not is_whole { done.late = true }
         return list

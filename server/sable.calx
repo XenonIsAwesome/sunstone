@@ -1,0 +1,451 @@
+/// The sublevels that the Sable mod keeps, which Create Aeronautics' ships are: blocks that stand apart from
+/// the world, somewhere far off in a plot of their own, with a position and a turn that put them among it.
+///
+/// Beside a dimension's `region` folder, `sublevels` holds three things. `r.X.Z.slvlr` has, for each chunk of a
+/// region, pointers to the sublevels held there. `r.X.Z.S.slvls` holds the sublevels themselves, as packed NBT.
+/// Both start with 1,024 spans, each a sector and how many follow. One too large for its file is beside it, in
+/// a folder of the same name that ends `.r` or `.s`. Only what a pointer points at is real.
+module server.sable
+
+import std.bytes.{u32_be}
+import std.fs.{list, metadata, read}
+import std.json.{Json}
+import std.nbt.{Tag, decode_named}
+import std.path
+import std.zlib.{Format, decompress}
+import server.mobs.{spot_of}
+import server.states.{AIR, States, UNKNOWN}
+import server.tile.{Volume}
+
+const REGION_SECTOR: usize = 128
+const STORE_SECTOR: usize = 4096
+/// The most a sublevel may unpack to.
+const LARGEST: usize = 1 << 26
+/// How many chunks from a tile a sublevel may be held and still reach into it.
+const REACH: i32 = 8
+/// The most places a sublevel's box may have, and the most of its blocks one tile sends.
+const ROOM: i64 = 1 << 22
+const MOST: usize = 20000
+const EMPTY: u16 = 65535
+
+// The sides of a block in the order the table has them, and the way each looks.
+const STEPS: [[i32; 3]; 6] = [[0, -1, 0], [0, 1, 0], [0, 0, -1], [0, 0, 1], [-1, 0, 0], [1, 0, 0]]
+
+/// The folder of a dimension's sublevels, which is beside its region files.
+pub fn sublevels_beside(regions: String) -> String {
+    return path.join(path.parent_dir(regions) ?? String(), "sublevels")
+}
+
+// A file's entry, unpacked, if it has one there. `beside` is the folder for those too large for it.
+fn entry_of(file: List<u8>, sector: usize, i: usize, beside: String) -> List<u8>? {
+    if file.len() < 4096 { return none }
+    let span = u32_be(file, i * 4)
+    if span == 0 { return none }
+    let at = usize(span >> 8) * sector
+    if at + 5 > file.len() { return none }
+    let long = usize(u32_be(file, at))
+    var packed: List<u8> = []
+    if file[at + 4] & 16 != 0 {
+        packed = match read(path.join(beside, "{i}.slvl")) {
+            ok(b) => b,
+            err(_) => return none,
+        }
+    } else {
+        if long < 2 or at + 4 + long > file.len() { return none }
+        packed = file[at + 5..at + 4 + long].copy()
+    }
+    return match decompress(packed, Format.Gzip, LARGEST) {
+        ok(b) => some(b),
+        err(_) => none,
+    }
+}
+
+fn root_of(bytes: List<u8>) -> Tag? {
+    var at: usize = 0
+    return match decode_named(bytes, mut at) {
+        ok((_, tag)) => some(tag),
+        err(_) => none,
+    }
+}
+
+fn contents(file: String) -> List<u8> {
+    return match read(file) {
+        ok(b) => b,
+        err(_) => [],
+    }
+}
+
+// The sublevels, unpacked, that are held in the chunks of one region file which `wanted` says, each once.
+fn held_in<F: Fn(i32, i32) -> bool>(folder: String, rx: i32, rz: i32, wanted: F, seen: mut Set<u32>, out: mut List<List<u8>>) {
+    let index = contents(path.join(folder, "r.{rx}.{rz}.slvlr"))
+    if index.len() < 4096 { return }
+    var stores = Map<u32, List<u8>>()
+    for i in 0usize..1024 {
+        if not wanted(rx * 32 + i32.wrap(i % 32), rz * 32 + i32.wrap(i / 32)) { continue }
+        let held = entry_of(index, REGION_SECTOR, i, path.join(folder, "r.{rx}.{rz}.r")) else { continue }
+        let tag = root_of(held) else { continue }
+        let Tag.IntArray(pointers) = tag.get("pointers") ?? Tag.End else { continue }
+        for p in pointers {
+            let pointer = u32.wrap(p)
+            if seen.contains(pointer) { continue }
+            seen.insert(pointer)
+            let store = pointer >> 16
+            if not stores.contains(store) { stores.insert(store, contents(path.join(folder, "r.{rx}.{rz}.{store}.slvls"))) }
+            let file = stores.find(store) else { continue }
+            if let body = entry_of(file, STORE_SECTOR, usize(pointer & 0xFFFF) % 1024, path.join(folder, "r.{rx}.{rz}.{store}.s")) { out.push(body) }
+        }
+    }
+}
+
+/// Every sublevel in a folder, unpacked, for whoever wants to know which blocks are in them.
+pub fn all_in(folder: String) -> List<List<u8>> {
+    var out: List<List<u8>> = []
+    let names = match list(folder) {
+        ok(n) => n,
+        err(_) => return out,
+    }
+    for name in names {
+        let parts = name.split(".")
+        if parts.len() != 4 or parts[3] != "slvlr" { continue }
+        let rx = i32.parse(parts[1]) else { continue }
+        let rz = i32.parse(parts[2]) else { continue }
+        var seen = Set<u32>()
+        held_in(folder, rx, rz, |x, z| x == x and z == z, mut seen, mut out)
+    }
+    return out
+}
+
+/// What says whether a folder of sublevels has been written to since it was last asked.
+pub fn stamp_of(folder: String) -> u64 {
+    var out: u64 = 0
+    let names = match list(folder) {
+        ok(n) => n,
+        err(_) => return out,
+    }
+    for name in names {
+        if let ok(m) = metadata(path.join(folder, name)) { out = out.wrapping_add(u64.wrap(m.modified.unix_ms).wrapping_mul(31).wrapping_add(m.size)) }
+    }
+    return out
+}
+
+/// The chunks of the world that sublevels lie over, by the bounds they're saved with.
+pub fn chunks_under(folder: String) -> Set<(i32, i32)> {
+    var out = Set<(i32, i32)>()
+    for bytes in all_in(folder) {
+        let tag = root_of(bytes) else { continue }
+        let bounds = tag.get("world_bounds") else { continue }
+        let (west, east) = (number(bounds, "minX"), number(bounds, "maxX"))
+        let (north, south) = (number(bounds, "minZ"), number(bounds, "maxZ"))
+        // One with no sense in its bounds is left out, and so is one as wide as no ship is.
+        if not (west.abs() < 30000000.0 and north.abs() < 30000000.0 and east - west >= 0.0 and east - west < 2048.0 and south - north >= 0.0 and south - north < 2048.0) { continue }
+        for cz in i32.saturate((north / 16.0).floor())..i32.saturate((south / 16.0).floor()) + 1 {
+            for cx in i32.saturate((west / 16.0).floor())..i32.saturate((east / 16.0).floor()) + 1 { out.insert((cx, cz)) }
+        }
+    }
+    return out
+}
+
+fn number(t: Tag, key: str) -> f64 {
+    return (t.get(String(key)) ?? Tag.End).as_float() ?? 0.0
+}
+
+fn vector(t: Tag) -> [f64; 3] {
+    return [number(t, "x"), number(t, "y"), number(t, "z")]
+}
+
+// A vector turned by a quaternion `[x, y, z, w]`.
+fn turned(q: [f64; 4], v: [f64; 3]) -> [f64; 3] {
+    let t = [2.0 * (q[1] * v[2] - q[2] * v[1]), 2.0 * (q[2] * v[0] - q[0] * v[2]), 2.0 * (q[0] * v[1] - q[1] * v[0])]
+    return [
+        v[0] + q[3] * t[0] + q[1] * t[2] - q[2] * t[1],
+        v[1] + q[3] * t[1] + q[2] * t[0] - q[0] * t[2],
+        v[2] + q[3] * t[2] + q[0] * t[1] - q[1] * t[0],
+    ]
+}
+
+// The number of a state as a palette entry has it: its name, and each property that isn't as it's given.
+fn state_of(entry: Tag, states: States) -> (u16, String)? {
+    let name = (entry.get("Name") ?? Tag.End).as_str() else { return none }
+    let block = states.by_name.find(name) else { return none }
+    var id = block.default
+    var said: List<String> = []
+    if let Tag.Compound(given) = entry.get("Properties") ?? Tag.End {
+        for p in block.properties {
+            let value = given.find(p.name) else { continue }
+            let text = value.as_str() else { continue }
+            var at: usize = 0
+            while at < p.values.len() and p.values[at] != text { at += 1 }
+            if at == p.values.len() { continue }
+            let had = usize((block.default - block.first) / p.stride) % p.values.len()
+            id = id + u32.wrap(at) * p.stride - u32.wrap(had) * p.stride
+            said.push("{p.name}={text}")
+        }
+    }
+    return some((u16.wrap(id), if said.is_empty() { name.copy() } else { "{name}[{said.join(",")}]" }))
+}
+
+/// A sublevel as it lies: its blocks in a box of its own, from a corner near the point it turns about.
+pub struct Ship {
+    pub id: String
+    pub at: [f64; 3]
+    pub turn: [f64; 4]
+    /// The point it turns about, from the corner of its box.
+    pub pivot: [f64; 3]
+    pub wide: [i32; 3]
+    /// For each place of the box, layer by layer, then along z, then x: its state's place in `palette`, or `EMPTY`.
+    pub cells: List<u16>
+    pub palette: List<(u16, String)>
+}
+
+/// A sublevel from its saved bytes, where the dimension's lowest layer is at `low`.
+pub fn read_ship(bytes: List<u8>, states: States, low: i32) -> Ship? {
+    let tag = root_of(bytes) else { return none }
+    let plot = tag.get("plot") else { return none }
+    // A shape that isn't known would be read wrong.
+    if (plot.get("data_version") ?? Tag.End).as_int() != some(1) { return none }
+    let pose = tag.get("pose") else { return none }
+    let placed = pose.get("position") else { return none }
+    let pinned = pose.get("rotation_point") else { return none }
+    let at = vector(placed)
+    let about = vector(pinned)
+    let o = pose.get("orientation") else { return none }
+    let turn = [number(o, "x"), number(o, "y"), number(o, "z"), number(o, "w")]
+    for v in [at[0], at[1], at[2], about[0], about[1], about[2]] {
+        if not (v.abs() < 60000000.0) { return none }
+    }
+    for v in turn {
+        if not (v.abs() <= 1.5) { return none }
+    }
+    let size = (plot.get("log_size") ?? Tag.End).as_int() else { return none }
+    if size < 0 or size > 10 { return none }
+    let side = f64.nearest(16i64 << u32.wrap(size))
+    let corner = [(about[0] / side).floor() * side, (about[2] / side).floor() * side]
+
+    var palette: List<(u16, String)> = []
+    var named = Map<String, u16>()
+    var found: List<([i32; 3], u16)> = []
+    let Tag.Compound(chunks) = plot.get("chunks") ?? Tag.End else { return none }
+    for (key, chunk) in chunks {
+        let k = i64.parse(key) else { continue }
+        let cx = i32.wrap(k)
+        let cz = i32.wrap(k >> 32)
+        let Tag.Compound(sections) = chunk.get("sections") ?? Tag.End else { continue }
+        for (index, section) in sections {
+            let sy = i32.parse(index) else { continue }
+            let held = section.get("block_states") else { continue }
+            let Tag.List(entries) = held.get("palette") ?? Tag.End else { continue }
+            var here: List<u16> = []
+            for e in entries {
+                // A block that isn't known closes every side, as in the world, and isn't told of. So does one
+                // there's no room left for in the palette.
+                var (id, said) = state_of(e, states) ?? (UNKNOWN, String())
+                if states.kinds[usize(id)] & AIR != 0 {
+                    here.push(EMPTY)
+                    continue
+                }
+                if palette.len() >= 4095 {
+                    id = UNKNOWN
+                    said = String()
+                }
+                if let had = named.get(said) {
+                    here.push(had)
+                } else {
+                    let mine = u16.wrap(palette.len())
+                    named.insert(said.copy(), mine)
+                    palette.push((id, said.copy()))
+                    here.push(mine)
+                }
+            }
+            var longs: List<i64> = []
+            if let Tag.LongArray(l) = held.get("data") ?? Tag.End { longs = l.copy() }
+            var bits: u32 = 4
+            while (1usize << bits) < here.len() { bits += 1 }
+            let each = usize(64 / bits)
+            for i in 0usize..4096 {
+                var n: usize = 0
+                if not longs.is_empty() {
+                    if i / each >= longs.len() { break }
+                    n = usize.wrap((u64.wrap(longs[i / each]) >> (u32.wrap(i % each) * bits)) & ((1u64 << bits) - 1))
+                }
+                if n >= here.len() or here[n] == EMPTY { continue }
+                if found.len() >= usize.wrap(ROOM) { return none }
+                // From the point it turns about, in whole blocks, so the numbers stay small.
+                found.push(([
+                    cx * 16 + i32.wrap(i % 16) + i32.saturate(corner[0] - about[0].floor()),
+                    low + sy * 16 + i32.wrap(i / 256) - i32.saturate(about[1].floor()),
+                    cz * 16 + i32.wrap(i / 16 % 16) + i32.saturate(corner[1] - about[2].floor()),
+                ], here[n]))
+            }
+        }
+    }
+    if found.is_empty() { return none }
+    var least = found[0].0
+    var most = found[0].0
+    for (p, _) in found {
+        for k in 0usize..3 {
+            least[k] = least[k].min(p[k])
+            most[k] = most[k].max(p[k])
+        }
+    }
+    let wide = [most[0] - least[0] + 1, most[1] - least[1] + 1, most[2] - least[2] + 1]
+    if i64(wide[0]) * i64(wide[1]) * i64(wide[2]) > ROOM { return none }
+    var cells: List<u16> = [EMPTY; usize.wrap(wide[0] * wide[1] * wide[2])]
+    for (p, s) in found { cells[usize.wrap(((p[1] - least[1]) * wide[2] + p[2] - least[2]) * wide[0] + p[0] - least[0])] = s }
+    var pivot: [f64; 3] = [0.0, 0.0, 0.0]
+    for k in 0usize..3 { pivot[k] = about[k] - about[k].floor() - f64(least[k]) }
+    var id = String()
+    if let Tag.IntArray(parts) = tag.get("uuid") ?? Tag.End {
+        for p in parts { id.push_str("{u32.wrap(p)}.") }
+    }
+    return some(Ship { id: id, at: at, turn: turn, pivot: pivot, wide: wide, cells: cells, palette: palette })
+}
+
+impl Ship {
+    /// Where a point of its box is in the world.
+    pub fn place(self, p: [f64; 3]) -> [f64; 3] {
+        let v = turned(self.turn, [p[0] - self.pivot[0], p[1] - self.pivot[1], p[2] - self.pivot[2]])
+        return [self.at[0] + v[0], self.at[1] + v[1], self.at[2] + v[2]]
+    }
+
+    fn holds(self, x: i32, y: i32, z: i32) -> u16? {
+        if x < 0 or y < 0 or z < 0 or x >= self.wide[0] or y >= self.wide[1] or z >= self.wide[2] { return none }
+        let s = self.cells[usize.wrap((y * self.wide[2] + z) * self.wide[0] + x)]
+        return if s == EMPTY { none } else { some(s) }
+    }
+
+    /// Whether any of its box may be over a tile.
+    fn reaches(self, tx: i32, tz: i32) -> bool {
+        var (west, east, north, south) = (1.0e12, -1.0e12, 1.0e12, -1.0e12)
+        for corner in 0usize..8 {
+            var p: [f64; 3] = [0.0, 0.0, 0.0]
+            for k in 0usize..3 { p[k] = if corner >> u32.wrap(k) & 1 != 0 { f64(self.wide[k]) } else { 0.0 } }
+            let at = self.place(p)
+            west = west.min(at[0])
+            east = east.max(at[0])
+            north = north.min(at[2])
+            south = south.max(at[2])
+        }
+        return east >= f64(tx) * 64.0 and west < f64(tx) * 64.0 + 64.0 and south >= f64(tz) * 64.0 and north < f64(tz) * 64.0 + 64.0
+    }
+
+    // Whether what's in a place keeps a side of it shut.
+    fn walls(self, x: i32, y: i32, z: i32, side: usize, states: States) -> bool {
+        let s = self.holds(x, y, z) else { return false }
+        let id = usize(self.palette[usize(s)].0)
+        let bit = u8.wrap(1u32 << u32.wrap(side))
+        return states.closes[id] & bit != 0 and states.covers[id] & bit != 0
+    }
+
+    /// Which places of its box, and of one layer all around it, are reached from outside without passing a
+    /// closed side. What's shut inside it stays untold, as what's under ground does.
+    pub fn reached(self, states: States) -> List<bool> {
+        let (w, h, d) = (self.wide[0] + 2, self.wide[1] + 2, self.wide[2] + 2)
+        var out: List<bool> = [false; usize.wrap(w * h * d)]
+        out[0] = true
+        var next: List<[i32; 3]> = [[0, 0, 0]]
+        while let from = next.pop() {
+            for (side, step) in STEPS.enumerate() {
+                let to = [from[0] + step[0], from[1] + step[1], from[2] + step[2]]
+                if to[0] < 0 or to[1] < 0 or to[2] < 0 or to[0] >= w or to[1] >= h or to[2] >= d { continue }
+                let i = usize.wrap((to[1] * d + to[2]) * w + to[0])
+                if out[i] { continue }
+                if let s = self.holds(from[0] - 1, from[1] - 1, from[2] - 1) {
+                    if states.closes[usize(self.palette[usize(s)].0)] & u8.wrap(1u32 << u32.wrap(side)) != 0 { continue }
+                }
+                if let s = self.holds(to[0] - 1, to[1] - 1, to[2] - 1) {
+                    if states.closes[usize(self.palette[usize(s)].0)] & u8.wrap(1u32 << u32.wrap(side ^ 1)) != 0 { continue }
+                }
+                out[i] = true
+                next.push(to)
+            }
+        }
+        return out
+    }
+}
+
+fn rounded(v: f64) -> f64 {
+    return f64.nearest(i64.round(v * 1000000.0)) / 1000000.0
+}
+
+// A tile's share of one sublevel: the blocks of it that show and whose middles are over the tile.
+fn share(ship: Ship, volume: Volume, states: States, tx: i32, tz: i32, id: usize) -> String? {
+    if not ship.reaches(tx, tz) { return none }
+    let reached = ship.reached(states)
+    let (w, d) = (ship.wide[0] + 2, ship.wide[2] + 2)
+    var told: List<([i32; 3], i64)> = []
+    var used: List<i64> = [-1; ship.palette.len()]
+    var names: List<String> = []
+    var brightest: u8 = 0
+    for y in 0..ship.wide[1] {
+        for z in 0..ship.wide[2] {
+            for x in 0..ship.wide[0] {
+                let s = ship.holds(x, y, z) else { continue }
+                if ship.palette[usize(s)].0 == UNKNOWN { continue }
+                let middle = [f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5]
+                let at = ship.place(middle)
+                if i32.saturate((at[0] / 64.0).floor()) != tx or i32.saturate((at[2] / 64.0).floor()) != tz { continue }
+                // It shows from an open place of its own box, and only if that place is open in the world too.
+                var shows = false
+                var light: u8 = 0
+                for side in 0usize..7 {
+                    let step: [i32; 3] = if side == 6 { [0, 0, 0] } else { STEPS[side] }
+                    if not reached[usize.wrap(((y + 1 + step[1]) * d + z + 1 + step[2]) * w + x + 1 + step[0])] { continue }
+                    // What's beside it may be reached from elsewhere, and keep this side shut all the same.
+                    if side < 6 and ship.walls(x + step[0], y + step[1], z + step[2], side ^ 1, states) { continue }
+                    let there = ship.place([middle[0] + f64(step[0]), middle[1] + f64(step[1]), middle[2] + f64(step[2])])
+                    match spot_of(volume, tx, tz, there) {
+                        Unseen => {},
+                        Above => {
+                            shows = true
+                            light = 0xF0
+                        },
+                        In(i) => {
+                            shows = true
+                            let here = volume.light_at(i)
+                            light = (light / 16).max(here / 16) * 16 + (light & 15).max(here & 15)
+                        },
+                    }
+                }
+                if not shows or told.len() >= MOST { continue }
+                if used[usize(s)] < 0 {
+                    used[usize(s)] = i64.wrap(names.len())
+                    names.push("{Json.Str(ship.palette[usize(s)].1.copy())}")
+                }
+                brightest = (brightest / 16).max(light / 16) * 16 + (brightest & 15).max(light & 15)
+                told.push(([x, y, z], used[usize(s)]))
+            }
+        }
+    }
+    if told.is_empty() { return none }
+    var least = told[0].0
+    for (p, _) in told {
+        for k in 0usize..3 { least[k] = least[k].min(p[k]) }
+    }
+    var cells: List<String> = []
+    for (p, s) in told { cells.push("{p[0] - least[0]},{p[1] - least[1]},{p[2] - least[2]},{s}") }
+    let at = ship.at.map(|v| rounded(v))
+    let q = ship.turn.map(|v| rounded(v))
+    var pivot = ship.pivot.map(|v| rounded(v))
+    for k in 0usize..3 { pivot[k] = rounded(ship.pivot[k] - f64(least[k])) }
+    return some("\{\"id\":{id},\"type\":\"sable:ship\",\"at\":[{at[0]},{at[1]},{at[2]}],\"turn\":0,\"head\":0,\"tilt\":0,\"baby\":false,\"light\":{brightest},\"ship\":\{\"uuid\":{Json.Str(ship.id.copy())},\"turn\":[{q[0]},{q[1]},{q[2]},{q[3]}],\"pivot\":[{pivot[0]},{pivot[1]},{pivot[2]}],\"palette\":[{names.join(",")}],\"cells\":[{cells.join(",")}]\}\}")
+}
+
+/// Adds to a tile's list of mobs what shows of the sublevels over it, once `volume` holds the tile, seen.
+pub fn ships_in(volume: Volume, folder: String, states: States, low: i32, tx: i32, tz: i32, out: mut List<String>) {
+    let (west, north) = (tx * 4 - REACH, tz * 4 - REACH)
+    let (east, south) = (tx * 4 + 3 + REACH, tz * 4 + 3 + REACH)
+    var held: List<List<u8>> = []
+    for rz in (north >> 5)..(south >> 5) + 1 {
+        for rx in (west >> 5)..(east >> 5) + 1 {
+            var seen = Set<u32>()
+            held_in(folder, rx, rz, |x, z| x >= west and x <= east and z >= north and z <= south, mut seen, mut held)
+        }
+    }
+    var had = Set<String>()
+    for bytes in held {
+        let ship = read_ship(bytes, states, low) else { continue }
+        if had.contains(ship.id) { continue }
+        had.insert(ship.id.copy())
+        if let said = share(ship, volume, states, tx, tz, 1000000 + out.len()) { out.push(said) }
+    }
+}

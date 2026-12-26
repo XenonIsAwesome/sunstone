@@ -12,5 +12,17 @@
   ],
   "create:block/water_wheel/block": [
     { "model": "create:block/water_wheel/wheel" }
+  ],
+  "simulated:block/swivel_bearing/block": [
+    { "model": "simulated:block/swivel_bearing/ironcog", "x": 180 },
+    { "model": "simulated:block/pedal_shaft/shaft_sixteenth", "x": 270 },
+    { "model": "simulated:block/pedal_shaft/shaft_sixteenth", "x": 90 }
+  ],
+  "simulated:block/swivel_bearing/block_assembled": [
+    { "model": "simulated:block/swivel_bearing/ironcog", "x": 180 },
+    { "model": "simulated:block/pedal_shaft/shaft_sixteenth", "x": 270 }
+  ],
+  "simulated:block/swivel_bearing/bearing_plate": [
+    { "model": "simulated:block/pedal_shaft/shaft_sixteenth", "x": 90 }
   ]
 }

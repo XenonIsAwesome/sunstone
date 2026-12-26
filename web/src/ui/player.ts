@@ -2,7 +2,9 @@
 // mouse looks about and the keys walk, as in the game. On a phone one thumb walks and the other looks.
 import type { Eyes, View } from "../map";
 import { clamp, mix, type Vec3 } from "../math";
-import { Blocked, Walker, type Wish } from "../walk";
+import { type Afloat, Blocked, Walker, type Wish } from "../walk";
+
+const NO_SHIPS: readonly Afloat[] = [];
 import { land } from "./flight";
 import { $, calm, HOME, type TheMap } from "./page";
 import { words } from "./words";
@@ -90,6 +92,7 @@ export class PlayerMode {
         get covered() { return map.covered; },
       },
       map.blocks,
+      () => map.layers.find((l) => l.ships)?.ships!() ?? NO_SHIPS,
     );
     const v = map.view;
     const feet: Vec3 = at ? [at.eye[0], at.eye[1] - 1.62, at.eye[2]] : this.landing(v);

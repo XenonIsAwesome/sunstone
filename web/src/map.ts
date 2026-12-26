@@ -1,4 +1,5 @@
 // The map: what's loaded, what's drawn, and where it's looked at from.
+import type { Afloat } from "./walk";
 import { bytes, insist, json, pauseBefore, Refused, spread } from "./again";
 import { Blocked } from "./walk";
 import { Crew } from "./crew";
@@ -128,6 +129,8 @@ export interface MapLayer {
   draw(frame: LayerFrame): void;
   /** Draws what casts a shadow, with the shadow map's own view in `frame.view`. */
   cast?(frame: LayerFrame): void;
+  /** The ships of blocks it draws, for walking on. The same list until they change. */
+  ships?(): readonly Afloat[];
   /** What's under a pixel, nearest first, for a click. */
   find?(from: Vec3, ray: Vec3): { distance: number; name: string; at: Vec3; player?: number; outline?: () => Outline | null } | null;
   /** The context was lost and made again: everything on the graphics card is gone. */

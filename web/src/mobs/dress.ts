@@ -95,6 +95,14 @@ export function dress(mob: Mob, shapes: Shapes, sheet: Sheet, things: Things, ki
   const out: Outfit = { pieces: [] };
   const { pieces } = out;
 
+  // A ship's blocks, turned about the point it turns about.
+  if (mob.ship) {
+    const [x, y, z] = mob.ship.pivot;
+    const place = chain(fromQuaternion(mob.ship.turn), move(-x, -y, -z));
+    for (const t of things.ship(mob.ship)) pieces.push({ thing: t, texture: "", tint: t.tint, how: t.clear ? "clear" : "cut", place });
+    return pieces.length ? out : null;
+  }
+
   const wear = (layer: string, texture: string, how: How = "cut", tint?: Rgb, place: Mat4 = USUAL) => {
     if (own(shapes.layers, layer)) pieces.push({ layer, texture, how, tint, place });
   };

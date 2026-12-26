@@ -5,7 +5,7 @@ import { Models, type Quad } from "../models";
 import type { Mat4 } from "../math";
 import type { Blocks as Table } from "../ready";
 import { type BiomeColors, tintOf } from "../tint";
-import { chain, fromQuaternion, grow, identity, move, own, Sides, type Solid, turnX, turnY, turnZ } from "./shapes";
+import { chain, fromQuaternion, grow, identity, move, own, Sides, type Ship, type Solid, turnX, turnY, turnZ } from "./shapes";
 import type { Sheet, Spot } from "./sheet";
 
 /** What the map knows of blocks, which `SunMap.blocks` gives. */
@@ -87,6 +87,64 @@ export class Things {
     if (out) return out;
     const id = this.stateOf(text);
     out = id === null ? [] : this.fromQuads(key, this.blocks.states.bake(id)[0] ?? [], (i) => this.stateTint(this.blocks.states.get(id), i));
+    this.made.set(key, out);
+    return out;
+  }
+
+  /** A ship's blocks in one solid for each tint, without the sides that are against whole blocks. */
+  ship({ palette, cells }: Ship): Thing[] {
+    const key = `ship ${JSON.stringify([palette, cells])}`;
+    let out = this.made.get(key);
+    if (out) return out;
+    const states = palette.map((text) => this.stateOf(text));
+    const quads = states.map((id) => (id === null ? [] : (this.blocks.states.bake(id)[0] ?? [])));
+    // The side of its block a quad lies flat on, as an axis and 0 or 1.
+    const sideOf = (q: Quad): [number, number] | null => {
+      for (let axis = 0; axis < 3; axis++) {
+        for (const edge of [0, 1]) if ([0, 1, 2, 3].every((i) => Math.abs(q.at[i * 3 + axis] - edge) < 1e-4)) return [axis, edge];
+      }
+      return null;
+    };
+    const whole = quads.map((all) => all.length === 6 && all.every((q) => q.pass === 0 && sideOf(q) !== null));
+    const there = new Map<string, number>();
+    for (let i = 0; i < cells.length; i += 4) there.set(`${cells[i]},${cells[i + 1]},${cells[i + 2]}`, cells[i + 3]);
+
+    const groups = new Map<string, { sides: Sides; count: number; tint?: Rgb; clear: boolean }>();
+    const full: Thing[] = [];
+    const finish = (name: string, g: { sides: Sides; tint?: Rgb; clear: boolean }) =>
+      full.push({ key: `${key.length} ${name} ${full.length}`, solid: g.sides.done(), tint: g.tint, clear: g.clear });
+    for (let i = 0; i < cells.length; i += 4) {
+      const at = [cells[i], cells[i + 1], cells[i + 2]];
+      const which = cells[i + 3];
+      for (const q of quads[which]) {
+        const side = sideOf(q);
+        if (side) {
+          const next = [...at];
+          next[side[0]] += side[1] * 2 - 1;
+          const beside = there.get(next.join(","));
+          if (beside !== undefined && whole[beside]) continue;
+        }
+        const color = (q as Quad & { color?: Rgb }).color;
+        const own = color ? (color.map((v) => v / 255) as Rgb) : this.stateTint(this.blocks.states.get(states[which]!), q.tint);
+        const clear = q.pass === 2;
+        const name = `${own ?? ""}|${clear}`;
+        let g = groups.get(name);
+        // A solid's corners are counted in 16 bits.
+        if (g && g.count === 16000) {
+          finish(name, g);
+          g = undefined;
+        }
+        if (!g) {
+          g = { sides: new Sides(1), count: 0, tint: own, clear };
+          groups.set(name, g);
+        }
+        const corners = [0, 1, 2, 3].map((c) => [q.at[c * 3] + at[0], q.at[c * 3 + 1] + at[1], q.at[c * 3 + 2] + at[2]]);
+        g.sides.side(corners, [0, 1, 2, 3].map((c) => [q.uv[c * 2] / 16, q.uv[c * 2 + 1] / 16]), 0, q.layer);
+        g.count++;
+      }
+    }
+    for (const [name, g] of groups) finish(name, g);
+    out = full;
     this.made.set(key, out);
     return out;
   }

@@ -1,5 +1,6 @@
 // The mobs and players on the map: a layer that loads those of the tiles near the view and draws
 // them with the game's own models, in the same light and shade as the blocks.
+import type { Afloat } from "../walk";
 import { bytes, insist, json, sleep, spread } from "../again";
 import { type Json, plainName, readLook } from "../look";
 import { Models } from "../models";
@@ -288,8 +289,22 @@ export class MobLayer implements MapLayer {
 
   // Loading.
 
+  private fleet: Stood["mob"][] = [];
+
+  ships() {
+    return this.fleet as (Stood["mob"] & Afloat)[];
+  }
+
+  // A new list only when there's another ship, or one of them lies otherwise.
+  private muster() {
+    const now: Stood["mob"][] = [];
+    if (this.shown) for (const slot of this.slots.values()) for (const m of slot.mobs) if (m.mob.ship) now.push(m.mob);
+    if (now.length !== this.fleet.length || now.some((m, i) => m !== this.fleet[i])) this.fleet = now;
+  }
+
   update(map: SunMap, now: number): boolean {
     this.map = map;
+    this.muster();
     if (!this.shapes || !this.shown) {
       this.onstep?.([]);
       return false;
@@ -439,7 +454,7 @@ export class MobLayer implements MapLayer {
     const look = mob.look ?? {};
     // Only a few look different from another angle.
     const facing = look.pose === "sleeping" || /arrow$|trident$/.test(mob.type) ? mob.turn : 0;
-    const key = `${mob.type}|${mob.baby}|${mob.scale ?? 1}|${JSON.stringify(look)}|${Math.round(mob.tilt / 5)}|${facing}`;
+    const key = `${mob.type}|${mob.baby}|${mob.scale ?? 1}|${JSON.stringify(look)}|${Math.round(mob.tilt / 5)}|${facing}|${mob.ship ? JSON.stringify(mob.ship) : ""}`;
     const known = this.outfits.get(key);
     this.fresh = true;
     if (known !== undefined) return (s.dressed = known);

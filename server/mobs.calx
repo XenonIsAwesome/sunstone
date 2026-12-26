@@ -41,7 +41,7 @@ pub fn entities_beside(regions: String) -> String {
 
 /// The JSON for a tile's mobs, from the entity files beside `regions`, the folder of the dimension's
 /// region files, and whether all of them could be read. `volume` must hold the tile, seen.
-pub fn mobs_in(volume: Volume, regions: String, tx: i32, tz: i32) -> (List<u8>, bool) {
+pub fn mobs_in(volume: Volume, regions: String, tx: i32, tz: i32, others: List<String> = []) -> (List<u8>, bool) {
     let (chunks, is_whole) = read_chunks(entities_beside(regions), tx, tz)
     var out: List<String> = []
     for c in chunks {
@@ -50,6 +50,7 @@ pub fn mobs_in(volume: Volume, regions: String, tx: i32, tz: i32) -> (List<u8>, 
             if spot_of(volume, tx, tz, f.place) != Spot.Unseen { add(volume, unpack_mob(c.bytes, f), tx, tz, f.depth, mut out) }
         }
     }
+    for said in others { out.push(said.copy()) }
     return ("[{out.join(",")}]".to_bytes(), is_whole)
 }
 
@@ -567,7 +568,8 @@ fn about(turn: LinkedMap<String, Tag>) -> String {
 }
 
 // A text display's text, as runs of one colour each: `[["text", "gold", bold]]`.
-fn runs(t: Tag) -> String {
+/// A text as the page takes it: its words, each with its colour, which is `given` where it names none.
+pub fn runs(t: Tag, given: String = String()) -> String {
     var out: List<String> = []
     var source = t.copy()
     if let s = t.as_str() {
@@ -576,7 +578,7 @@ fn runs(t: Tag) -> String {
             if let ok(inner) = parse_snbt(s) { source = inner }
         }
     }
-    run(source, String(), false, 0, mut out)
+    run(source, given, false, 0, mut out)
     return "[{out.join(",")}]"
 }
 

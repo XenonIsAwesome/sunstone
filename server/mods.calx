@@ -7,13 +7,14 @@
 module server.mods
 
 import std.bytes.{u32_be}
-import std.fs.{list, read}
+import std.fs.{FsError, exists, list, make_dir_all, read, remove_dir_all, remove_file, temp_dir, write}
 import std.image.png.{decode}
 import std.json.{Json, parse}
 import std.nbt.{Tag, decode_any}
 import std.path
 import server.dimensions.{regions_in}
 import server.jar.{Jar}
+import server.sable.{all_in, sublevels_beside}
 import server.obj.{from_mesh, materials}
 import server.states.{name_of}
 import server.world.{HEADER, entry, is_place, unpack}
@@ -47,6 +48,78 @@ pub fn jars_in(folder: String) -> List<String> ! Error {
     }
     out.sort()
     return out
+}
+
+/// The jars packed inside `jars` that hold blocks, unpacked to files of a new temporary folder so that
+/// they're read like any other. Some mods are only a jar of others, as Create Aeronautics is.
+pub fn bundled_in(jars: List<String>, notes: mut List<String>) -> List<String> {
+    var out: List<String> = []
+    var had = Set<String>()
+    var folder = String()
+    for jar in jars {
+        let outer = match Jar.open(jar) {
+            ok(j) => j,
+            err(_) => continue,
+        }
+        for i in 0..outer.len() {
+            let name = outer.name(i)
+            if not name.starts_with("META-INF/jarjar/") or not name.ends_with(".jar") { continue }
+            let file = path.file_name(name) ?? String()
+            if had.contains(file) { continue }
+            had.insert(file.copy())
+            let bytes = match outer.read(i) {
+                ok(b) => b,
+                err(why) => {
+                    notes.push("A jar in {jar} can't be read: {why}")
+                    continue
+                },
+            }
+            if folder.is_empty() {
+                folder = match unpacking() {
+                    ok(d) => d,
+                    err(why) => {
+                        notes.push("Jars inside mods aren't read, as there's nowhere to unpack them: {why}")
+                        return out
+                    },
+                }
+            }
+            let at = path.join(folder, file)
+            if let err(why) = write(at, bytes) {
+                notes.push("A jar in {jar} can't be unpacked: {why}")
+                continue
+            }
+            let inner = match Jar.open(at) {
+                ok(j) => j,
+                err(_) => continue,
+            }
+            var has_blocks = false
+            for k in 0..inner.len() {
+                if inner.name(k).contains("/blockstates/") {
+                    has_blocks = true
+                    break
+                }
+            }
+            if has_blocks { out.push(at) } else { _ = try_remove(at) }
+        }
+    }
+    return out
+}
+
+// One folder for them, emptied at each start, so that copies don't pile up.
+fn unpacking() -> String ! FsError {
+    let new = try temp_dir()
+    let folder = path.join(path.parent_dir(new) ?? new.copy(), "sunstone-bundled")
+    try remove_dir_all(new)
+    if exists(folder) { try remove_dir_all(folder) }
+    try make_dir_all(folder)
+    return folder
+}
+
+fn try_remove(file: String) -> bool {
+    return match remove_file(file) {
+        ok => true,
+        err(_) => false,
+    }
 }
 
 fn max_of(a: usize, b: usize) -> usize {
@@ -442,6 +515,10 @@ fn blocks_in(folders: List<String>, known: Set<String>) -> Found {
                 if let err(_) = unpack(bytes[from + 4], bytes, from + 5, end, mut flat) { continue }
                 look_through(mut flat, known, mut found)
             }
+        }
+        for held in all_in(sublevels_beside(folder)) {
+            var bytes = held.copy()
+            look_through(mut bytes, known, mut found)
         }
     }
     return found

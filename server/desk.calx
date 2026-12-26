@@ -1369,6 +1369,8 @@ impl Desk {
             }
         }
         if chunks.is_empty() { return }
+        // A tile's list has its signs' words in it, as well as its mobs.
+        for i in chunks { self.outdate(key(MOBS, d, (rx * 32 + i32(i) % 32) >> 2, (rz * 32 + i32(i) / 32) >> 2)) }
         self.outdate(key(OVERVIEW, d, rx, rz))
         for (x, z) in tiles {
             for which in 1..PATCH + 1 {

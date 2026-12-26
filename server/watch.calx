@@ -13,6 +13,7 @@ import std.thread.{Task}
 import std.time.{Instant, Timestamp}
 import server.dimensions.{Dimension, dimension_folders, make_dimension, open_packs, regions_in}
 import server.mobs.{entities_beside}
+import server.sable.{chunks_under, stamp_of, sublevels_beside}
 import server.store.{mark_of}
 import server.world.{HEADER, entry, has_finished, is_place}
 
@@ -53,6 +54,12 @@ struct Seen {
     header: List<u8>
 }
 
+// What was last seen of a dimension's sublevels.
+struct Afloat {
+    stamp: u64
+    under: Set<(i32, i32)>
+}
+
 /// What's known of one dimension's files.
 pub struct Files {
     folder: String
@@ -91,6 +98,8 @@ impl Task for Watcher {
         // Those with a roof, which aren't shown.
         var hidden = Set<String>()
         var looks: u32 = 0
+        // Where each dimension's sublevels were at the last look, and what their folder was like.
+        var afloat: List<Afloat> = []
         loop {
             let start = unsafe { Instant.now() }
             var told = false
@@ -137,6 +146,25 @@ impl Task for Watcher {
                     out.send(n.copy())
                     told = true
                 }
+            }
+            // A dimension's two lots of files are side by side, so the first of each two says where it is.
+            for d in 0..files.len() / 2 {
+                let folder = sublevels_beside(files[d * 2].folder)
+                while afloat.len() <= d { afloat.push(Afloat { stamp: 0, under: Set() }) }
+                let stamp = stamp_of(folder)
+                if stamp == afloat[d].stamp { continue }
+                let under = match isolate(|| chunks_under(folder)) {
+                    ok(found) => found,
+                    err(_) => continue,
+                }
+                // Both where they were and where they are now is to be listed again.
+                var all = under.copy()
+                for at in afloat[d].under { all.insert(at) }
+                for (cx, cz) in all {
+                    out.send(News.Moved { dimension: d, x: cx >> 5, z: cz >> 5, chunks: [u16.wrap((cz & 31) * 32 + (cx & 31))] })
+                    told = true
+                }
+                afloat[d] = Afloat { stamp: stamp, under: under }
             }
             if told { self.waker.wake() }
             looks += 1

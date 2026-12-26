@@ -17,7 +17,7 @@ import scene.{serve}
 import tiles.{ask, unpack}
 
 /// What may be said of one, by the contract.
-const KEYS: [str; 10] = ["id", "type", "at", "turn", "head", "tilt", "baby", "look", "name", "light"]
+const KEYS: [str; 11] = ["id", "type", "at", "turn", "head", "tilt", "baby", "look", "name", "light", "ship"]
 /// Names that mustn't be in an answer, whatever they're in.
 const SECRETS: [str; 16] = ["uuid", "owner", "health", "inventory", "items", "brain", "home", "home_pos", "age", "gossips", "custom_name", "tags", "pos", "offers", "loot_table", "passengers"]
 const RX: i32 = 0

@@ -1,0 +1,162 @@
+/// What's written on signs. The board is a block like any other, but its words are only in the chunk's block
+/// entities, so they're sent as the text displays the page draws already, beside the tile's mobs.
+module server.signs
+
+import std.math.{cos, sin}
+import std.nbt.{Tag, decode_named}
+import std.nbt.region.{RegionFile}
+import server.mobs.{runs, spot_of}
+import server.tile.{Volume}
+
+// How big a letter's pixel is on a sign beside one of a text display, and how high its four lines are.
+const SCALE: f64 = 0.4166667
+const HIGH: f64 = 0.4166667
+const PI: f64 = 3.141592653589793
+
+/// Adds the words of the signs in a tile that show to `out`, once `volume` holds the tile, seen.
+pub fn signs_in(volume: Volume, regions: String, tx: i32, tz: i32, out: mut List<String>) {
+    var region = match RegionFile.open_read("{regions}/r.{tx >> 3}.{tz >> 3}.mca") {
+        ok(r) => r,
+        err(_) => return,
+    }
+    for i in 0..16 {
+        let (x, z) = (tx * 4 + i % 4, tz * 4 + i / 4)
+        if not region.has(x, z) { continue }
+        if let ok(some(bytes)) = region.read_bytes(x, z) {
+            // Most chunks have none, and aren't unpacked any further.
+            if has_text(bytes) { signs_of(bytes, volume, tx, tz, mut out) }
+        }
+    }
+    match region.close() {
+        ok => {},
+        err(_) => {},
+    }
+}
+
+// Whether a chunk's bytes name the text of a sign's front anywhere.
+fn has_text(b: List<u8>) -> bool {
+    let word = "front_text".to_bytes()
+    var i: usize = 0
+    while i + word.len() <= b.len() {
+        if b[i] == word[0] {
+            var k: usize = 1
+            while k < word.len() and b[i + k] == word[k] { k += 1 }
+            if k == word.len() { return true }
+        }
+        i += 1
+    }
+    return false
+}
+
+fn whole(t: Tag, key: str) -> i32? {
+    let v = (t.get(String(key)) ?? Tag.End).as_int() else { return none }
+    return some(i32.saturate(f64.nearest(v)))
+}
+
+// The name and properties of the block at a place, from a chunk's own palettes.
+fn block_at(chunk: Tag, x: i32, y: i32, z: i32) -> Tag? {
+    let Tag.List(sections) = chunk.get("sections") ?? Tag.End else { return none }
+    for s in sections {
+        if whole(s, "Y") != some(y >> 4) { continue }
+        let held = s.get("block_states") else { return none }
+        let Tag.List(palette) = held.get("palette") ?? Tag.End else { return none }
+        var n: usize = 0
+        if let Tag.LongArray(longs) = held.get("data") ?? Tag.End {
+            var bits: u32 = 4
+            while (1usize << bits) < palette.len() { bits += 1 }
+            let each = usize(64 / bits)
+            let i = usize.wrap(((y & 15) * 16 + (z & 15)) * 16 + (x & 15))
+            if i / each >= longs.len() { return none }
+            n = usize.wrap((u64.wrap(longs[i / each]) >> (u32.wrap(i % each) * bits)) & ((1u64 << bits) - 1))
+        }
+        return if n < palette.len() { some(palette[n].copy()) } else { none }
+    }
+    return none
+}
+
+// The colour of a side's words: dye's own where it glows, and darker where it doesn't.
+fn ink(dye: String, glows: bool) -> String {
+    var rgb: u32 = 0
+    for (name, colour) in [("white", 0xFFFFFFu32), ("orange", 0xFF681F), ("magenta", 0xFF00FF), ("light_blue", 0x9AC0CD), ("yellow", 0xFFFF00), ("lime", 0xBFFF00), ("pink", 0xFF69B4), ("gray", 0x808080), ("light_gray", 0xD3D3D3), ("cyan", 0x00FFFF), ("purple", 0xA020F0), ("blue", 0x0000FF), ("brown", 0x8B4513), ("green", 0x00FF00), ("red", 0xFF0000)] {
+        if dye == name { rgb = colour }
+    }
+    let digits = "0123456789abcdef".to_bytes()
+    var out: List<u8> = "#".to_bytes()
+    for shift in [16u32, 8, 0] {
+        var part = (rgb >> shift) & 255
+        if not glows { part = part * 2 / 5 }
+        out.push(digits[usize(part >> 4)])
+        out.push(digits[usize(part & 15)])
+    }
+    return String.from_utf8(out) ?? String("#000000")
+}
+
+fn rounded(v: f64) -> f64 {
+    return f64.nearest(i64.round(v * 100000.0)) / 100000.0
+}
+
+fn signs_of(bytes: List<u8>, volume: Volume, tx: i32, tz: i32, out: mut List<String>) {
+    var from: usize = 0
+    let chunk = match decode_named(bytes, mut from) {
+        ok((_, tag)) => tag,
+        err(_) => return,
+    }
+    let Tag.List(entities) = chunk.get("block_entities") ?? Tag.End else { return }
+    for sign in entities {
+        if sign.get("front_text") == none { continue }
+        // Those that hang are laid out otherwise, and aren't written yet.
+        let id = (sign.get("id") ?? Tag.End).as_str() ?? String()
+        if id != "minecraft:sign" { continue }
+        let x = whole(sign, "x") else { continue }
+        let y = whole(sign, "y") else { continue }
+        let z = whole(sign, "z") else { continue }
+        let state = block_at(chunk, x, y, z) else { continue }
+        let name = (state.get("Name") ?? Tag.End).as_str() ?? String()
+        let given = state.get("Properties") ?? Tag.End
+        let on_wall = name.ends_with("_wall_sign")
+        var degrees = 0.0
+        if on_wall {
+            let facing = (given.get("facing") ?? Tag.End).as_str() ?? String()
+            degrees = if facing == "west" { 90.0 } else if facing == "north" { 180.0 } else if facing == "east" { 270.0 } else { 0.0 }
+        } else if name.ends_with("_sign") {
+            degrees = f64.nearest(i64.parse((given.get("rotation") ?? Tag.End).as_str() ?? String()) ?? 0) * 22.5
+        } else {
+            continue
+        }
+        let at = [f64(x) + 0.5, f64(y), f64(z) + 0.5]
+        var light: u8 = 0xF0
+        match spot_of(volume, tx, tz, [at[0], at[1] + 0.5, at[2]]) {
+            Unseen => continue,
+            Above => {},
+            In(i) => {
+                light = volume.light_at(i)
+            },
+        }
+        let up = (if on_wall { 0.5208333 } else { 0.8333333 }) - HIGH / 2.0
+        for (key, back) in [("front_text", false), ("back_text", true)] {
+            let side = sign.get(String(key)) else { continue }
+            let Tag.List(messages) = side.get("messages") ?? Tag.End else { continue }
+            let glows = (side.get("has_glowing_text") ?? Tag.End).as_int() == some(1)
+            let colour = ink((side.get("color") ?? Tag.End).as_str() ?? String(), glows)
+            var said: List<String> = []
+            var any = false
+            for (k, line) in messages.enumerate() {
+                if k >= 4 { break }
+                if k > 0 { said.push("[\"\\n\",\"{colour}\",false]") }
+                let words = runs(line, colour)
+                if words.len() > 2 and not words.contains("[\"\",") {
+                    said.push(words[1..words.len() - 1])
+                    any = true
+                }
+            }
+            if not any { continue }
+            // Turned about the block's middle, just clear of the board's face.
+            let turn = -(degrees + if back { 180.0 } else { 0.0 }) * PI / 180.0
+            let ahead = if on_wall { -0.37 } else { 0.058 }
+            // A wall sign's back is against its wall.
+            if back and on_wall { continue }
+            let (dx, dz) = (ahead * sin(turn), ahead * cos(turn))
+            out.push("\{\"id\":{2000000 + out.len()},\"type\":\"minecraft:text_display\",\"at\":[{at[0]},{at[1]},{at[2]}],\"turn\":0,\"head\":0,\"tilt\":0,\"baby\":false,\"light\":{light},\"look\":\{\"text\":[{said.join(",")}],\"width\":200,\"back\":0,\"solid\":255,\"move\":[{rounded(dx)},{rounded(up)},{rounded(dz)}],\"left\":[0,{rounded(sin(turn / 2.0))},0,{rounded(cos(turn / 2.0))}],\"scale\":[{SCALE},{SCALE},{SCALE}]{if glows { ",\"bright\":240" } else { "" }}\}\}")
+        }
+    }
+}

@@ -134,6 +134,15 @@ Mobs, and things such as armor stands, paintings and boats, are read from the wo
 
 A world on disk has no live players. Until the map runs inside a server, `--pretend N` makes up N players who walk about on the surface, so there's something to see. `/world.json` then has `"pretend": true`, and the page says they're made up. `/events` sends them a few times a second as `players`, with `[{ "id": 1, "name": "Pretend 1", "dimension": 0, "at": [0, 64, 0], "turn": 0, "head": 0, "tilt": 0, "skin": "wide/steve", "pose": "standing" }]`. A real player's rules will be the same as a mob's, and one who sneaks, is invisible, spectates or has vanished is never sent.
 
+### Ships and signs
+
+The same list carries two things that aren't entities.
+
+- **Sable sublevels**, read from the `sublevels` folder beside a dimension's `region`, as type `sable:ship`. `at`, `light` and `ship` say where it is: `ship` has `uuid`, `turn` (a quaternion), `pivot` (the point of its box that stands at `at`), `palette` (states as `name[key=value,...]`) and `cells` (four numbers a block: x, y, z and its place in the palette). A tile gets only the blocks whose middles are over it.
+  - A block is sent only if it can be reached from outside its ship without passing a closed side, **and** the place it's reached from is open in the world. What's shut in a hull, and a ship in a closed room, stay on the server.
+  - A list is made again when the sublevel files change, for where the ship was and where it is. `server/sable.calx` has the format.
+- **The words on signs**, as `minecraft:text_display` entries, only where the sign's place is open. Hanging signs, and signs on ships, aren't written yet. A list is made again when its chunks are saved.
+
 ## Links with a picture
 
 [calcite.md](calcite.md) has what they're for. This is how they're made.
@@ -169,6 +178,8 @@ How solid a pixel of the scene is says where water is: 0 there, and 1 anywhere e
 - **`DEVELOP` makes a picture of it**, with glow, and as bright as eyes that have got used to it would see it.
 
 ## Player mode
+
+Ships stop a walker as blocks of the world do, by the same rule for each state. A turned block's box is cut into pieces, each with a box of its own square to the world.
 
 `SunMap.walker` is asked before each frame where someone's eyes are, and the map's own view goes along. `Walker` in `walk.ts` knows nothing of the map: it's given `Ground`, so it's tested on ground made up for it. What stops someone comes from the shape a block is drawn with, so blocks from packs and mods work too.
 

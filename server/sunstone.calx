@@ -31,7 +31,7 @@ import server.link.{LARGEST, Link, Stage, Step, beside}
 import server.preview.{Previews}
 import server.ready.{make_ready}
 import server.mobs.{Pretenders}
-import server.mods.{add_mods, jars_in}
+import server.mods.{add_mods, bundled_in, jars_in}
 import server.settings.{Settings}
 import server.shapes.{Outfits, Tailor}
 import server.slider.{Slider, time_in}
@@ -276,6 +276,8 @@ fn prepare(args: Args) -> Prepared ! Error {
         // The jar is only held for as long as it takes to start.
         var mods: List<String> = []
         if let folder = args.mods { mods = try jars_in(folder) }
+        let inside = bundled_in(mods.copy(), mut notes)
+        mods.extend(inside)
         // The mods go under the packs, so that a pack can change how they look.
         var looks: List<String> = [jar.copy()]
         looks.extend(mods.copy())

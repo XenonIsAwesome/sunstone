@@ -5,10 +5,17 @@
 // what's there. A walker can't go on from it, or they'd see the world from its hollow side.
 import { FLUID, SOLID } from "./look";
 import { clamp, type Vec3 } from "./math";
+import { fromQuaternion, type Ship } from "./mobs/shapes";
 import type { Blocks } from "./ready";
 
 /** A box in a cell: its low corner, then its high one. */
 export type Box = readonly [number, number, number, number, number, number];
+
+/** A ship of blocks among the world's, standing where its `pivot` is put at `at`. */
+export interface Afloat {
+  at: readonly [number, number, number];
+  ship: Ship;
+}
 
 /** What a walker must know of the world. */
 export interface Ground {
@@ -293,9 +300,82 @@ export class Blocked implements Ground {
   private readonly shapes = new Map<number, readonly Box[]>();
   private readonly seen = new Uint8Array(WIDE ** 3);
 
-  constructor(private readonly map: Told, private readonly blocks: Blocks) {}
+  constructor(private readonly map: Told, private readonly blocks: Blocks, private readonly ships?: () => readonly Afloat[]) {}
+
+  // What ships hold in each cell of the world, worked out again when the list of them is another.
+  private fleet?: readonly Afloat[];
+  private readonly aboard = new Map<string, Box[]>();
+  private readonly rungs = new Set<string>();
+
+  private board() {
+    const fleet = this.ships?.();
+    if (fleet === this.fleet) return;
+    this.fleet = fleet;
+    this.aboard.clear();
+    this.rungs.clear();
+    for (const one of fleet ?? []) this.place(one);
+  }
+
+  // Puts each block of a ship where it lies in the world, with the shape a block of the world would have.
+  // A walker only meets boxes that are square to the world, so a turned block's are cut small, and the
+  // box around each piece is what stops them.
+  private place({ at, ship }: Afloat) {
+    const m = fromQuaternion(ship.turn);
+    const square = [0, 1, 2, 4, 5, 6, 8, 9, 10].every((i) => Math.abs(m[i]) < 0.06 || Math.abs(Math.abs(m[i]) - 1) < 0.06);
+    const cuts = square ? [1, 1, 1] : Math.abs(m[5] - 1) < 0.06 ? [4, 1, 4] : [4, 4, 4];
+    const turned = (x: number, y: number, z: number) => [0, 1, 2].map((k) => at[k] + m[k] * (x - ship.pivot[0]) + m[4 + k] * (y - ship.pivot[1]) + m[8 + k] * (z - ship.pivot[2]));
+    const states = ship.palette.map((text) => {
+      const [name, rest] = text.replace("]", "").split("[");
+      return this.blocks.find(name, Object.fromEntries((rest ?? "").split(",").filter(Boolean).map((p) => p.split("="))));
+    });
+    const { cells } = ship;
+    for (let i = 0; i < cells.length; i += 4) {
+      const id = states[cells[i + 3]];
+      if (id === null || id === undefined) continue;
+      if (CLIMBED.test(this.blocks.get(id).name)) this.rungs.add(turned(cells[i] + 0.5, cells[i + 1] + 0.5, cells[i + 2] + 0.5).map(Math.floor).join());
+      for (const box of this.shapeOf(id)) {
+        const size = [0, 1, 2].map((k) => (box[k + 3] - box[k]) / cuts[k]);
+        for (let c = 0; c < cuts[0] * cuts[1] * cuts[2]; c++) {
+          const nth = [c % cuts[0], Math.floor(c / cuts[0]) % cuts[1], Math.floor(c / (cuts[0] * cuts[1]))];
+          const low = [Infinity, Infinity, Infinity];
+          const high = [-Infinity, -Infinity, -Infinity];
+          for (let corner = 0; corner < 8; corner++) {
+            const p = [0, 1, 2].map((k) => cells[i + k] + box[k] + (nth[k] + ((corner >> k) & 1)) * size[k]);
+            turned(p[0], p[1], p[2]).forEach((v, k) => {
+              low[k] = Math.min(low[k], v);
+              high[k] = Math.max(high[k], v);
+            });
+          }
+          this.shelve(low, high);
+        }
+      }
+    }
+  }
+
+  // A box of the world, in every cell it reaches into, as that cell has it.
+  private shelve(low: number[], high: number[]) {
+    const from = low.map((v) => Math.floor(v + HAIR));
+    const to = high.map((v) => Math.floor(v - HAIR));
+    for (let y = from[1]; y <= to[1]; y++) {
+      for (let z = from[2]; z <= to[2]; z++) {
+        for (let x = from[0]; x <= to[0]; x++) {
+          const key = `${x},${y},${z}`;
+          let held = this.aboard.get(key);
+          if (!held) this.aboard.set(key, (held = []));
+          held.push([low[0] - x, low[1] - y, low[2] - z, high[0] - x, high[1] - y, high[2] - z]);
+        }
+      }
+    }
+  }
 
   boxes(x: number, y: number, z: number): readonly Box[] {
+    this.board();
+    const own = this.landed(x, y, z);
+    const ships = this.aboard.size ? this.aboard.get(`${x},${y},${z}`) : undefined;
+    return ships ? [...own, ...ships] : own;
+  }
+
+  private landed(x: number, y: number, z: number): readonly Box[] {
     const id = this.map.blockAt(x, y, z);
     if (id === null) {
       // Until the blocks are in, the land's as high as from far off.
@@ -306,8 +386,9 @@ export class Blocked implements Ground {
   }
 
   within(x: number, y: number, z: number): "water" | "lava" | "climb" | null {
+    this.board();
     const id = this.map.blockAt(x, y, z);
-    if (!id) return null;
+    if (!id) return this.rungs.size && this.rungs.has(`${x},${y},${z}`) ? "climb" : null;
     const { name, props } = this.blocks.get(id);
     if (name === "minecraft:lava") return "lava";
     if ((this.blocks.flags[id] ?? 0) & FLUID || props.waterlogged === "true") return "water";

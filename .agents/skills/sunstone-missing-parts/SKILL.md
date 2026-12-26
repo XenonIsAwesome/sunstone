@@ -43,7 +43,7 @@ In the mod's jar (a zip; extract into an empty scratch folder, never run anythin
 5. If still unclear, the class names in the jar (`*Renderer`, `*PartialModels`) and, for an open-source mod, its
    source say which model the renderer draws and how it turns it.
 
-Jars bundled in `META-INF/jarjar/` are not read by Sunstone at all. Say so; an entry won't help.
+Jars bundled in `META-INF/jarjar/` are read as well, so look inside them for the models. What a mod's renderer draws may be flipped or moved from how its model lies (Simulated's swivel bearing draws its cog facing backwards): if a part leaves a gap, read the renderer with `javap -c -p`.
 
 ## 3. Write `data/parts.json`
 

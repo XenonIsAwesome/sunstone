@@ -316,6 +316,19 @@ export function solidOf(shape: Shape): Solid {
 }
 
 /** What `/entities` gives. */
+/** A Sable sublevel, such as a ship of Create Aeronautics, as far as it's over one tile. */
+export interface Ship {
+  uuid: string;
+  /** How it's turned, as a quaternion. */
+  turn: [number, number, number, number];
+  /** The point it turns about, which is where the ship stands, from the corner of its box. */
+  pivot: [number, number, number];
+  /** Its states, as `name[key=value,...]`. */
+  palette: string[];
+  /** For each block, four numbers: x, y and z from the corner of its box, and its state's place in `palette`. */
+  cells: number[];
+}
+
 export interface Mob {
   id: number;
   type: string;
@@ -330,6 +343,8 @@ export interface Mob {
   light?: number;
   name?: string;
   look?: Json;
+  /** For a `sable:ship`, the blocks of it that show here. */
+  ship?: Ship;
   /** Whether it's a player whom others aren't told of. */
   hidden?: boolean;
 }

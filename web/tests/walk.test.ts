@@ -1,6 +1,8 @@
 // How someone walks, on ground made up for it. From web/: bun test
 import { describe, expect, test } from "bun:test";
-import { type Box, type Ground, Walker, type Wish } from "../src/walk";
+import { SOLID } from "../src/look";
+import type { Blocks } from "../src/ready";
+import { type Afloat, Blocked, type Box, type Ground, type Told, Walker, type Wish } from "../src/walk";
 
 const WHOLE: Box = [0, 0, 0, 1, 1, 1];
 const still: Wish = { ahead: 0, right: 0, up: false, down: false, run: false, hops: false };
@@ -167,5 +169,38 @@ describe("elsewhere", () => {
     run(w, 3, still);
     expect(w.at[1]).toBeGreaterThan(-6.7);
     expect(w.onGround).toBe(true);
+  });
+});
+
+describe("ships", () => {
+  const names = ["minecraft:air", "minecraft:stone", "minecraft:torch"];
+  const table = {
+    flags: [0, SOLID, 0],
+    find: (name: string) => names.indexOf(name),
+    get: (id: number) => ({ name: names[id], props: {} }),
+    bake: () => [[]],
+  } as unknown as Blocks;
+  const empty: Told = { blockAt: () => 0, ground: () => null, opens: () => true, covered: false };
+  // One block along x from the block the ship turns about, which is at 10, 5, 10.
+  const ship = (turn: [number, number, number, number], state: string): Afloat => ({
+    at: [10.5, 5.5, 10.5],
+    ship: { uuid: "a", turn, pivot: [0.5, 0.5, 0.5], palette: [state], cells: [1, 0, 0, 0] },
+  });
+  const over = (one: Afloat) => new Blocked(empty, table, () => [one]);
+
+  test("stop a walker where their blocks are", () => {
+    const g = over(ship([0, 0, 0, 1], "minecraft:stone"));
+    expect(g.boxes(11, 5, 10)).toEqual([[0, 0, 0, 1, 1, 1]]);
+    expect(g.boxes(10, 5, 10)).toEqual([]);
+  });
+  test("don't where a block of the world wouldn't", () => {
+    expect(over(ship([0, 0, 0, 1], "minecraft:torch")).boxes(11, 5, 10)).toEqual([]);
+  });
+  test("turn their boxes with them", () => {
+    // A quarter turn about the upright takes east to north.
+    const half = Math.SQRT1_2;
+    const g = over(ship([0, half, 0, half], "minecraft:stone"));
+    expect(g.boxes(10, 5, 9).length).toBeGreaterThan(0);
+    expect(g.boxes(11, 5, 10)).toEqual([]);
   });
 });

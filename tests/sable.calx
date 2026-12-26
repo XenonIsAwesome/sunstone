@@ -1,0 +1,268 @@
+/// Tests for Sable's sublevels, which are read from files made here. What matters most is what's left out:
+/// what's shut inside a ship, a ship that's out of sight, and a saved one that nothing points at any more.
+/// From the project's folder:
+///
+///     calx test tests/sable.calx
+module tests.sable
+
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.nbt.{Tag, encode_named}
+import std.nbt.region.{RegionFile}
+import std.time.{Instant}
+import std.zlib.{Format, compress}
+import server.sable.{all_in, chunks_under, read_ship, ships_in}
+import server.signs.{signs_in}
+import server.states.{States, read_states}
+import server.tile.{LAYER, Volume}
+
+const TABLE: str = "\{\"flags\":[1,4,8,8],\"closes\":[0,63,0,1],\"covers\":[0,63,0,1],\"blocks\":[[\"minecraft:air\",0,0,[]],[\"minecraft:stone\",1,1,[]],[\"minecraft:chest\",2,2,[]],[\"minecraft:slab\",3,3,[]]]\}"
+
+// Where the plot is, far off.
+const PLOT: f64 = 20480000.0
+
+fn compound(parts: List<(String, Tag)>) -> Tag {
+    var out = LinkedMap<String, Tag>()
+    for (name, tag) in parts { out.insert(name.copy(), tag.copy()) }
+    return Tag.Compound(out)
+}
+
+fn xyz(x: f64, y: f64, z: f64) -> Tag {
+    return compound([(String("x"), Tag.Double(x)), (String("y"), Tag.Double(y)), (String("z"), Tag.Double(z))])
+}
+
+// A sublevel that stands with its first block's middle at `at`, turned by `turn`. `blocks` are places in the
+// section, each with 1 for stone or 2 for a chest.
+fn sublevel(id: i32, at: [f64; 3], turn: [f64; 4], blocks: List<(usize, usize, usize, i64)>) -> List<u8> {
+    var longs: List<i64> = [0; 256]
+    for (x, y, z, kind) in blocks {
+        let i = (y * 16 + z) * 16 + x
+        longs[i / 16] = longs[i / 16] | (kind << u32.wrap(i % 16 * 4))
+    }
+    var palette: List<Tag> = []
+    for name in ["minecraft:air", "minecraft:stone", "minecraft:chest", "minecraft:slab", "m:unheard_of"] { palette.push(compound([(String("Name"), Tag.String(String(name)))])) }
+    let held = compound([(String("palette"), Tag.List(palette)), (String("data"), Tag.LongArray(longs))])
+    let sections = compound([(String("4"), compound([(String("block_states"), held)]))])
+    let plot = compound([
+        (String("data_version"), Tag.Int(1)), (String("log_size"), Tag.Int(7)),
+        (String("chunks"), compound([(String("0"), compound([(String("sections"), sections)]))])),
+    ])
+    let q = compound([(String("x"), Tag.Double(turn[0])), (String("y"), Tag.Double(turn[1])), (String("z"), Tag.Double(turn[2])), (String("w"), Tag.Double(turn[3]))])
+    let pose = compound([(String("position"), xyz(at[0], at[1], at[2])), (String("rotation_point"), xyz(PLOT + 0.5, 0.5, PLOT + 0.5)), (String("orientation"), q)])
+    var bounds: List<(String, Tag)> = []
+    for (name, v) in [("minX", at[0] - 2.0), ("minY", at[1] - 2.0), ("minZ", at[2] - 2.0), ("maxX", at[0] + 2.0), ("maxY", at[1] + 2.0), ("maxZ", at[2] + 2.0)] { bounds.push((String(name), Tag.Double(v))) }
+    let root = compound([(String("uuid"), Tag.IntArray([id, 0, 0, 0])), (String("plot"), plot), (String("pose"), pose), (String("world_bounds"), compound(bounds))])
+    var out: List<u8> = []
+    encode_named(String(), root, mut out)
+    return out
+}
+
+fn put_u32(file: mut List<u8>, at: usize, v: u32) {
+    for k in 0usize..4 { file[at + k] = u8.wrap(v >> u32.wrap(24 - 8 * k)) }
+}
+
+// Writes `bytes` as entry `i` of a file with sectors of `sector` bytes, at the end of it.
+fn entry(file: mut List<u8>, sector: usize, i: usize, bytes: List<u8>, outside: bool) {
+    while file.len() < 4096 or file.len() % sector != 0 { file.push(0) }
+    let at = file.len()
+    let packed = if outside { List<u8>() } else { compress(bytes, Format.Gzip, 6) }
+    for _ in 0..5 + packed.len() { file.push(0) }
+    put_u32(mut file, at, u32.wrap(packed.len() + 1))
+    file[at + 4] = if outside { 1 | 16 } else { 1 }
+    for (k, b) in packed.enumerate() { file[at + 5 + k] = b }
+    put_u32(mut file, i * 4, u32.wrap(at / sector) << 8 | u32.wrap((5 + packed.len() + sector - 1) / sector))
+}
+
+// A folder whose chunk 0, 0 points at the first `pointed` of `subs`, all of which are in its one store.
+fn folder_of(name: str, subs: List<List<u8>>, pointed: usize, outside: bool) -> String ! Error {
+    let folder = "{temp_dir()!}/sunstone-sable-{name}"
+    try make_dir_all("{folder}/r.0.0.0.s")
+    var store: List<u8> = []
+    for (i, s) in subs.enumerate() {
+        entry(mut store, 4096, i, s, outside)
+        if outside { try write("{folder}/r.0.0.0.s/{i}.slvl", compress(s, Format.Gzip, 6)) }
+    }
+    var pointers: List<i32> = []
+    for i in 0..pointed { pointers.push(i32.wrap(i)) }
+    var held: List<u8> = []
+    encode_named(String(), compound([(String("pointers"), Tag.IntArray(pointers))]), mut held)
+    var index: List<u8> = []
+    entry(mut index, 128, 0, held, false)
+    try write("{folder}/r.0.0.slvlr", index)
+    try write("{folder}/r.0.0.0.slvls", store)
+    return folder
+}
+
+const STILL: [f64; 4] = [0.0, 0.0, 0.0, 1.0]
+
+fn states() -> States ! Error {
+    return try read_states(String(TABLE))
+}
+
+// A tile's worth of places from height 0 to 16, every one of them open to the sky, or none.
+fn volume(open: bool) -> Volume {
+    var v = Volume.new()
+    v.floor = 0
+    v.high = 32
+    v.kinds = [0; LAYER * 32]
+    v.open = [if open { 1u8 } else { 0u8 }; LAYER * 32]
+    v.lit = [240; LAYER * 32]
+    return v
+}
+
+// A box of stone three wide with a chest in its middle, and with or without a way in from above.
+fn boxed(lid: bool) -> List<(usize, usize, usize, i64)> {
+    var out: List<(usize, usize, usize, i64)> = []
+    for y in 0usize..3 {
+        for z in 0usize..3 {
+            for x in 0usize..3 {
+                if x == 1 and y == 1 and z == 1 { out.push((x, y, z, 2)) } else if lid or not (x == 1 and y == 2 and z == 1) { out.push((x, y, z, 1)) }
+            }
+        }
+    }
+    return out
+}
+
+fn sent(folder: String, open: bool) -> String ! Error {
+    var out: List<String> = []
+    ships_in(volume(open), folder, try states(), -64, 0, 0, mut out)
+    return out.join(",")
+}
+
+@test
+fn what_is_shut_inside_a_ship_stays_untold() ! Error {
+    let shut = try folder_of("shut", [sublevel(1, [8.5, 5.5, 8.5], STILL, boxed(true))], 1, false)
+    let said = try sent(shut, true)
+    assert(said.contains("minecraft:stone"))
+    assert(not said.contains("minecraft:chest"))
+    let open = try folder_of("open", [sublevel(1, [8.5, 5.5, 8.5], STILL, boxed(false))], 1, false)
+    let seen = try sent(open, true)
+    assert(seen.contains("minecraft:chest"))
+    try remove_dir_all(shut)
+    try remove_dir_all(open)
+}
+
+@test
+fn a_ship_out_of_sight_is_not_sent() ! Error {
+    let folder = try folder_of("dark", [sublevel(1, [8.5, 5.5, 8.5], STILL, [(0, 0, 0, 1)])], 1, false)
+    let dark = try sent(folder, false)
+    assert(dark == "")
+    try remove_dir_all(folder)
+}
+
+@test
+fn only_what_is_pointed_at_is_read() ! Error {
+    let two: List<List<u8>> = [sublevel(1, [8.5, 5.5, 8.5], STILL, [(0, 0, 0, 1)]), sublevel(2, [20.5, 5.5, 8.5], STILL, [(0, 0, 0, 2)])]
+    let folder = try folder_of("stale", two, 1, false)
+    assert(all_in(folder).len() == 1)
+    let said = try sent(folder, true)
+    assert(not said.contains("minecraft:chest"))
+    try remove_dir_all(folder)
+}
+
+@test
+fn one_too_large_for_its_file_is_read_from_beside_it() ! Error {
+    let folder = try folder_of("large", [sublevel(1, [8.5, 5.5, 8.5], STILL, [(0, 0, 0, 1)])], 1, true)
+    assert(all_in(folder).len() == 1)
+    try remove_dir_all(folder)
+}
+
+@test
+fn a_turned_ship_lies_as_it_is_turned() ! Error {
+    // Half a turn about the upright takes what was east of the point to the west of it.
+    let bytes = sublevel(1, [8.5, 5.5, 8.5], [0.0, 1.0, 0.0, 0.0], [(0, 0, 0, 1), (3, 0, 0, 1)])
+    let ship = read_ship(bytes, try states(), -64) else { fail "not read" }
+    let far = ship.place([3.5, 0.5, 0.5])
+    assert((far[0] - 5.5).abs() < 0.0001)
+    assert((far[1] - 5.5).abs() < 0.0001)
+    assert((far[2] - 8.5).abs() < 0.0001)
+}
+
+@test
+fn the_chunks_under_a_ship_left_of_nought_are_found() ! Error {
+    let folder = try folder_of("under", [sublevel(1, [-20.0, 5.0, -1.0], STILL, [(0, 0, 0, 1)])], 1, false)
+    let under = chunks_under(folder)
+    assert(under.contains((-2, -1)))
+    assert(under.contains((-2, 0)))
+    try remove_dir_all(folder)
+}
+
+// A chest shut in a box of one kind of block, with another kind straight above it.
+fn lidded(walls: i64, lid: i64) -> List<(usize, usize, usize, i64)> {
+    var out: List<(usize, usize, usize, i64)> = []
+    for (x, y, z, kind) in boxed(true) {
+        out.push((x, y, z, if kind == 2 { 2 } else if x == 1 and y == 2 and z == 1 { lid } else { walls }))
+    }
+    return out
+}
+
+@test
+fn a_hull_of_unknown_blocks_is_as_shut_as_any() ! Error {
+    let folder = try folder_of("unknown", [sublevel(1, [8.5, 5.5, 8.5], STILL, lidded(4, 4))], 1, false)
+    let said = try sent(folder, true)
+    assert(not said.contains("minecraft:chest"))
+    assert(not said.contains("unheard_of"))
+    try remove_dir_all(folder)
+}
+
+@test
+fn a_slab_keeps_what_is_under_it_shut() ! Error {
+    // The slab's own place is reached from above, and its underside is closed.
+    let folder = try folder_of("slab", [sublevel(1, [8.5, 5.5, 8.5], STILL, lidded(1, 3))], 1, false)
+    let said = try sent(folder, true)
+    assert(said.contains("minecraft:slab"))
+    assert(not said.contains("minecraft:chest"))
+    try remove_dir_all(folder)
+}
+
+// What's told of a world with one sign that says "secret", where its place is open or isn't.
+fn read_sign(open: bool) -> String ! Error {
+    let folder = "{temp_dir()!}/sunstone-sign-{open}"
+    try make_dir_all(folder)
+    let words = |w: str| compound([(String("messages"), Tag.List([Tag.String(String(w))]))])
+    let sign = compound([
+        (String("id"), Tag.String(String("minecraft:sign"))), (String("x"), Tag.Int(3)), (String("y"), Tag.Int(5)), (String("z"), Tag.Int(3)),
+        (String("front_text"), words("secret")), (String("back_text"), words("")),
+    ])
+    let held = compound([(String("palette"), Tag.List([compound([(String("Name"), Tag.String(String("minecraft:oak_sign")))])]))])
+    let section = compound([(String("Y"), Tag.Byte(0)), (String("block_states"), held)])
+    var region = try RegionFile.open("{folder}/r.0.0.mca")
+    try region.write(0, 0, compound([(String("block_entities"), Tag.List([sign])), (String("sections"), Tag.List([section]))]))
+    try region.close()
+    var out: List<String> = []
+    signs_in(volume(open), folder, 0, 0, mut out)
+    try remove_dir_all(folder)
+    return out.join(",")
+}
+
+@test
+fn a_sign_in_a_shut_place_is_not_read_out() ! Error {
+    let seen = try read_sign(true)
+    assert(seen.contains("secret"))
+    let shut = try read_sign(false)
+    assert(shut == "")
+}
+
+// A ship of 4,096 blocks across the border of two tiles.
+@test
+fn a_large_ship_is_quick_to_list() ! Error {
+    var blocks: List<(usize, usize, usize, i64)> = []
+    for y in 0usize..16 {
+        for z in 0usize..16 {
+            for x in 0usize..16 { blocks.push((x, y, z, 1)) }
+        }
+    }
+    let folder = try folder_of("big", [sublevel(1, [60.5, 5.5, 8.5], STILL, blocks)], 1, false)
+    let table = try states()
+    let v = volume(true)
+    let start = unsafe { Instant.now() }
+    var near: List<String> = []
+    ships_in(v, folder, table, -64, 0, 0, mut near)
+    let one = unsafe { Instant.now() }.nanos_since(start)
+    var far: List<String> = []
+    ships_in(v, folder, table, -64, 0, 1, mut far)
+    let other = unsafe { Instant.now() }.nanos_since(start) - one
+    println("listed in {one / 1000} µs, passed over in {other / 1000} µs, {near.join(",").len()} bytes")
+    assert(not near.is_empty())
+    assert(far.is_empty())
+    try remove_dir_all(folder)
+}
