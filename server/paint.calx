@@ -55,6 +55,8 @@ const MAP: usize = 256
 /// The most pixels a texture is wide. Every one of them goes to each visitor's graphics card, about 160 MB
 /// in all at this size, and four times that at twice it.
 const SHARPEST: usize = 128
+/// The size there is for mods' finer textures, where the rest are coarser.
+const MODS: usize = 32
 
 // What one layer is made of: a part of a picture, and whether its look may be shared.
 struct Job {
@@ -96,6 +98,11 @@ pub fn paint(pictures: List<Texture>) -> Paints {
     var size: usize = 16
     // To the nearest power of two, as a logarithm rounds.
     while size < SHARPEST and f64.nearest(u64(common)) >= f64.nearest(u64(size)) * 2.0.sqrt() { size *= 2 }
+    // A mod's blocks may be drawn finer than the game's, and would lose half of it at the game's size. Twice
+    // that is as far as they take everything else with them.
+    for (i, p) in pictures.enumerate() {
+        if size < MODS and all[i].wide >= MODS and p.name.contains(":block/") and not p.name.starts_with("minecraft:") { size = MODS }
+    }
 
     let cuts = skins()
     var jobs: List<Job> = []
