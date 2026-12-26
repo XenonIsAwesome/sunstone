@@ -1,0 +1,23 @@
+services:
+  sunstone:
+    build:
+      context: .
+      args:
+        # Has to be the world's version.
+        MINECRAFT_VERSION: ${MINECRAFT_VERSION:?set MINECRAFT_VERSION in .env}
+    image: sunstone:local
+    # The server only listens on 127.0.0.1, so it shares the host's network. It's at http://127.0.0.1:8123.
+    network_mode: host
+    init: true
+    restart: unless-stopped
+    volumes:
+      # WORLD, in .env, names the world folder. A missing one is an error, not an empty folder of root's.
+      - type: bind
+        source: ${WORLD:?set WORLD in .env}
+        target: /world
+        read_only: true
+        bind:
+          create_host_path: false
+      # MODS, in .env, names a folder of mods' jars, for their blocks. Without it there are none.
+      - ${MODS:-/dev/null}:/mods:ro
+    command: ${MODS:+--mods /mods}

@@ -1,0 +1,6 @@
+*
+!server
+!data/blocks.json
+!web
+web/node_modules
+web/dist*
